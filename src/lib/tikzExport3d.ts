@@ -1,5 +1,12 @@
 import type { ExportAxisScales, GraphSettings3D, PreparedExpression3D, Viewport3D } from '../types';
-import { parseSurfaceDomainBounds } from './mathParser3d';
+import { parseParamRange, parseSurfaceDomainBounds } from './mathParser3d';
+import {
+  curveResolution,
+  implicitBounds,
+  implicitResolution,
+  meshImplicit,
+  parametricSurfaceResolution
+} from './geometry3d';
 import { formatNumber } from './formatting';
 import { convertAstToTikz3D } from './tikzExpr3d';
 
@@ -29,8 +36,115 @@ function tikzColor(hex: string): string {
   return `{rgb,255:red,${r};green,${g};blue,${b}}`;
 }
 
+function colormapStyle(expr: PreparedExpression3D, index: number, opacity: string, fineMesh = false): string {
+  const color = tikzColor(expr.color);
+  const { r, g, b } = hexToRgb(expr.color);
+  const lines = fineMesh
+    ? 'draw opacity=0.3, line width=0.2pt'
+    : `draw opacity=0.85, line width=${(expr.lineWidth * 0.45).toFixed(2)}pt${expr.dashed ? ', dashed' : ''}`;
+  return `shader=faceted, colormap={surface${index}}{rgb255(0cm)=(${r},${g},${b}); rgb255(1cm)=(${r},${g},${b})}, faceted color=${color}, fill opacity=${opacity}, ${lines}, unbounded coords=jump`;
+}
+
+function restrictToView(viewport: Viewport3D): string {
+  return `restrict x to domain=${formatNumber(viewport.xMin)}:${formatNumber(viewport.xMax)}, restrict y to domain=${formatNumber(viewport.yMin)}:${formatNumber(viewport.yMax)}, restrict z to domain=${formatNumber(viewport.zMin)}:${formatNumber(viewport.zMax)}`;
+}
+
+const inView = (viewport: Viewport3D, x: number, y: number, z: number) =>
+  Number.isFinite(x + y + z) && x >= viewport.xMin && x <= viewport.xMax && y >= viewport.yMin
+  && y <= viewport.yMax && z >= viewport.zMin && z <= viewport.zMax;
+
+const label = (expr: PreparedExpression3D) => expr.rawInput.replace(/[\r\n]/g, ' ');
+
+/** Implicit surfaces have no PGFPlots primitive, so the mesh is exported as rectangle patches. */
+function implicitToTikz(expr: PreparedExpression3D, viewport: Viewport3D, index: number): string[] {
+  const bounds = implicitBounds(expr, viewport);
+  if (!expr.implicitEvaluator || !bounds) return [`% Skipped ${label(expr)}: domain is outside viewport.`];
+  // A coarser mesh than the preview keeps LaTeX compile times reasonable.
+  const mesh = meshImplicit(expr.implicitEvaluator, bounds, Math.min(28, implicitResolution(expr.samples)));
+  if (!mesh.quadCount) return [`% Skipped implicit surface ${index + 1}: no points inside the visible bounds.`];
+
+  const rows: string[] = [];
+  for (let corner = 0; corner < mesh.quadCount * 4; corner += 1) {
+    const v = mesh.quads[corner] * 3;
+    rows.push(`  ${formatNumber(mesh.vertices[v])} ${formatNumber(mesh.vertices[v + 1])} ${formatNumber(mesh.vertices[v + 2])}\\\\`);
+  }
+
+  return [
+    `% Implicit surface ${index + 1}: ${label(expr)}`,
+    `\\addplot3[patch, patch type=rectangle, ${colormapStyle(expr, index, expr.dashed ? '0.35' : '0.75', true)}]`,
+    'table[row sep=\\\\] {',
+    '  x y z\\\\',
+    ...rows,
+    '};'
+  ];
+}
+
+function parametricSurfaceToTikz(expr: PreparedExpression3D, viewport: Viewport3D, index: number): string[] {
+  const fns = expr.paramEvaluators;
+  if (!fns || !expr.paramNodes) return [];
+  const [uName, vName] = expr.paramVars;
+  const uRange = parseParamRange(expr.paramMin ?? '', expr.paramMax ?? '');
+  const vRange = parseParamRange(expr.param2Min ?? '', expr.param2Max ?? '');
+  const n = Math.min(40, parametricSurfaceResolution(expr.samples));
+  const style = `surf, ${colormapStyle(expr, index, expr.dashed ? '0.2' : '0.45')}`;
+  const comment = `% Parametric surface ${index + 1}: ${label(expr)}, ${uName} in [${formatNumber(uRange.min)}, ${formatNumber(uRange.max)}], ${vName} in [${formatNumber(vRange.min)}, ${formatNumber(vRange.max)}]`;
+
+  const symbolic = expr.paramNodes.map((node) => convertAstToTikz3D(node, { [uName]: 'x', [vName]: 'y' }));
+  if (symbolic.every((part) => part.ok && part.expression)) {
+    return [comment,
+      `\\addplot3[${style}, domain=${formatNumber(uRange.min)}:${formatNumber(uRange.max)}, y domain=${formatNumber(vRange.min)}:${formatNumber(vRange.max)}, samples=${n + 1}, samples y=${n + 1}, ${restrictToView(viewport)}]`,
+      `({${symbolic[0].expression}}, {${symbolic[1].expression}}, {${symbolic[2].expression}});`
+    ];
+  }
+
+  const rows: string[] = [];
+  for (let j = 0; j <= n; j += 1) {
+    const v = vRange.min + ((vRange.max - vRange.min) * j) / n;
+    for (let i = 0; i <= n; i += 1) {
+      const u = uRange.min + ((uRange.max - uRange.min) * i) / n;
+      const [x, y, z] = fns.map((fn) => fn(u, v));
+      rows.push(inView(viewport, x, y, z) ? `  ${formatNumber(x)} ${formatNumber(y)} ${formatNumber(z)}\\\\` : '  nan nan nan\\\\');
+    }
+  }
+  return [comment,
+    `\\addplot3[${style}, mesh/ordering=x varies, mesh/rows=${n + 1}, mesh/cols=${n + 1}]`,
+    'table[row sep=\\\\] {', '  x y z\\\\', ...rows, '};'];
+}
+
+function curveToTikz(expr: PreparedExpression3D, viewport: Viewport3D, index: number): string[] {
+  const fns = expr.paramEvaluators;
+  if (!fns || !expr.paramNodes) return [];
+  const [tName] = expr.paramVars;
+  const range = parseParamRange(expr.paramMin ?? '', expr.paramMax ?? '');
+  const n = Math.min(400, curveResolution(expr.samples));
+  const style = `color=${tikzColor(expr.color)}, line width=${(expr.lineWidth * 0.6).toFixed(2)}pt${expr.dashed ? ', dashed' : ''}, mark=none, unbounded coords=jump, z buffer=none`;
+  const comment = `% Curve ${index + 1}: ${label(expr)}, ${tName} in [${formatNumber(range.min)}, ${formatNumber(range.max)}]`;
+
+  const symbolic = expr.paramNodes.map((node) => convertAstToTikz3D(node, { [tName]: '\\t' }));
+  if (symbolic.every((part) => part.ok && part.expression)) {
+    return [comment,
+      `\\addplot3[${style}, variable=\\t, domain=${formatNumber(range.min)}:${formatNumber(range.max)}, samples=${n + 1}, samples y=0, ${restrictToView(viewport)}]`,
+      `({${symbolic[0].expression}}, {${symbolic[1].expression}}, {${symbolic[2].expression}});`
+    ];
+  }
+
+  const rows: string[] = [];
+  for (let i = 0; i <= n; i += 1) {
+    const t = range.min + ((range.max - range.min) * i) / n;
+    const [x, y, z] = fns.map((fn) => fn(t));
+    rows.push(inView(viewport, x, y, z) ? `  ${formatNumber(x)} ${formatNumber(y)} ${formatNumber(z)}\\\\` : '  nan nan nan\\\\');
+  }
+  return [comment, `\\addplot3[${style}]`, 'table[row sep=\\\\] {', '  x y z\\\\', ...rows, '};'];
+}
+
 function surfaceToTikz(expr: PreparedExpression3D, viewport: Viewport3D, index: number): string[] {
-  if (!expr.visible || !expr.evaluator || expr.error) {
+  if (!expr.visible || expr.error) {
+    return [];
+  }
+  if (expr.kind === 'implicit') return implicitToTikz(expr, viewport, index);
+  if (expr.kind === 'parametric') return parametricSurfaceToTikz(expr, viewport, index);
+  if (expr.kind === 'curve') return curveToTikz(expr, viewport, index);
+  if (!expr.evaluator) {
     return [];
   }
 
@@ -146,7 +260,7 @@ export function generateTikzExport3D({ expressions, viewport, settings, scale = 
   });
 
   if (body.length === 0) {
-    body.push('% No visible valid surfaces to export.');
+    body.push('% No visible valid surfaces or curves to export.');
   }
 
   if (settings.showBox) body.push('% Bounding box', ...boxLines(viewport));

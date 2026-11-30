@@ -61,6 +61,13 @@ export interface Expression3D {
   domainXMax: string;
   domainYMin: string;
   domainYMax: string;
+  /** Parameter interval for t (curves) or u (surfaces); blank means 0. */
+  paramMin?: string;
+  /** Blank means 2π. */
+  paramMax?: string;
+  /** Interval for the second surface parameter v. */
+  param2Min?: string;
+  param2Max?: string;
 }
 
 export interface PreparedExpression extends Expression {
@@ -74,11 +81,16 @@ export interface PreparedExpression extends Expression {
 }
 
 export interface PreparedExpression3D extends Expression3D {
+  kind: 'surface' | 'implicit' | 'curve' | 'parametric';
   normalizedInput: string;
   latex: string | null;
   error: string | null;
   evaluator: ((x: number, y: number) => number | null) | null;
+  implicitEvaluator: ((x: number, y: number, z: number) => number) | null;
+  paramEvaluators: [(...args: number[]) => number, (...args: number[]) => number, (...args: number[]) => number] | null;
+  paramVars: string[];
   node: MathNode | null;
+  paramNodes: [MathNode, MathNode, MathNode] | null;
 }
 
 export interface Point {

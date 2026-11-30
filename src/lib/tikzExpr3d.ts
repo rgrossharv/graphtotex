@@ -10,10 +10,10 @@ function wrapBinary(op: string, left: string, right: string): string {
   return `(${left})${op}(${right})`;
 }
 
-function convertNode(node: MathNode): TikzExpr3DResult {
+function convertNode(node: MathNode, vars: Record<string, string>): TikzExpr3DResult {
   if (node.type === 'ParenthesisNode') {
     const content = (node as unknown as { content: MathNode }).content;
-    return convertNode(content);
+    return convertNode(content, vars);
   }
 
   if (node.type === 'ConstantNode') {
@@ -29,8 +29,8 @@ function convertNode(node: MathNode): TikzExpr3DResult {
 
   if (node.type === 'SymbolNode') {
     const name = (node as unknown as { name: string }).name;
-    if (name === 'x' || name === 'y') {
-      return { ok: true, expression: name };
+    if (Object.prototype.hasOwnProperty.call(vars, name)) {
+      return { ok: true, expression: vars[name] };
     }
     if (name === 'pi') {
       return { ok: true, expression: 'pi' };
@@ -50,7 +50,7 @@ function convertNode(node: MathNode): TikzExpr3DResult {
     };
 
     if (operatorNode.isUnary() && (operatorNode.op === '-' || operatorNode.op === '+')) {
-      const arg = convertNode(operatorNode.args[0]);
+      const arg = convertNode(operatorNode.args[0], vars);
       if (!arg.ok || !arg.expression) {
         return arg;
       }
@@ -61,8 +61,8 @@ function convertNode(node: MathNode): TikzExpr3DResult {
       return { ok: false, reason: 'Only binary operators are supported.' };
     }
 
-    const left = convertNode(operatorNode.args[0]);
-    const right = convertNode(operatorNode.args[1]);
+    const left = convertNode(operatorNode.args[0], vars);
+    const right = convertNode(operatorNode.args[1], vars);
 
     if (!left.ok) {
       return left;
@@ -103,7 +103,7 @@ function convertNode(node: MathNode): TikzExpr3DResult {
       return { ok: false, reason: `${fnName} with multiple arguments is unsupported.` };
     }
 
-    const arg = convertNode(fnNode.args[0]);
+    const arg = convertNode(fnNode.args[0], vars);
     if (!arg.ok || !arg.expression) {
       return arg;
     }
@@ -133,10 +133,14 @@ function convertNode(node: MathNode): TikzExpr3DResult {
   return { ok: false, reason: `Unsupported node type ${node.type}` };
 }
 
-export function convertAstToTikz3D(node: MathNode | null): TikzExpr3DResult {
+/** `vars` maps expression variables to PGFPlots names, e.g. { u: 'x', v: 'y' } or { t: '\\t' }. */
+export function convertAstToTikz3D(
+  node: MathNode | null,
+  vars: Record<string, string> = { x: 'x', y: 'y' }
+): TikzExpr3DResult {
   if (!node) {
     return { ok: false, reason: 'No parsed expression.' };
   }
 
-  return convertNode(node);
+  return convertNode(node, vars);
 }

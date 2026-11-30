@@ -1,12 +1,12 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
-  type WheelEvent as ReactWheelEvent
+  type PointerEvent as ReactPointerEvent
 } from 'react';
 import type { GraphSettings3D, PreparedExpression3D, Viewport3D } from '../types';
-import { parseSurfaceDomainBounds } from '../lib/mathParser3d';
+import { geometryFor, type ExpressionGeometry } from '../lib/geometry3d';
 import { buildTicks } from '../lib/viewport';
 import { rotateViewport3D, scaleBounds3D, zoomCamera3D } from '../lib/viewport3d';
 
@@ -18,36 +18,35 @@ interface GraphCanvas3DProps {
   onViewportChange: (next: Viewport3D) => void;
 }
 
-interface ScreenPoint {
-  px: number;
-  py: number;
-  depth: number;
-}
-
 interface SegmentStyle {
   color: string;
   width: number;
   dashed: boolean;
 }
 
-interface RenderSegment {
-  a: ScreenPoint;
-  b: ScreenPoint;
-  depth: number;
-  style: SegmentStyle;
+/** Drawing style shared by many primitives; primitives refer to it by index so batching is a cheap compare. */
+interface DrawStyle {
+  fill: string | null;
+  stroke: string | null;
+  width: number;
+  dashed: boolean;
 }
 
-interface RenderFace {
-  points: [ScreenPoint, ScreenPoint, ScreenPoint, ScreenPoint];
-  depth: number;
-  fillStyle: string;
+/** One expression's cached geometry plus how to paint it. */
+interface Layer {
+  expr: PreparedExpression3D;
+  geometry: ExpressionGeometry;
 }
 
-interface WorldPoint {
-  x: number;
-  y: number;
-  z: number;
-}
+const SHADE_LEVELS = 16;
+/** Above this many implicit quads, a coarser mesh is drawn while the view moves. */
+const INTERACTIVE_QUAD_BUDGET = 14000;
+// Light from the upper left, slightly toward the viewer, in view space (x right, y up, z toward camera).
+const LIGHT = (() => {
+  const v = [-0.35, 0.55, 0.76];
+  const length = Math.hypot(v[0], v[1], v[2]);
+  return v.map((c) => c / length);
+})();
 
 function hexToRgb(hex: string): { r: number; g: number; b: number } {
   const cleaned = hex.replace('#', '');
@@ -65,7 +64,16 @@ function rgbaFromHex(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function normalizeWheelDelta(event: ReactWheelEvent<HTMLCanvasElement>, height: number): number {
+function shadedFills(hex: string, alpha: number): string[] {
+  const { r, g, b } = hexToRgb(hex);
+  return Array.from({ length: SHADE_LEVELS }, (_, level) => {
+    const factor = 0.38 + 0.72 * (level / (SHADE_LEVELS - 1));
+    const c = (value: number) => Math.min(255, Math.round(value * factor));
+    return `rgba(${c(r)}, ${c(g)}, ${c(b)}, ${alpha})`;
+  });
+}
+
+function normalizeWheelDelta(event: WheelEvent, height: number): number {
   const modeScale =
     event.deltaMode === WheelEvent.DOM_DELTA_LINE
       ? 16
@@ -77,7 +85,8 @@ function normalizeWheelDelta(event: ReactWheelEvent<HTMLCanvasElement>, height: 
   return dominantDelta * modeScale;
 }
 
-function createProjector(viewport: Viewport3D, width: number, height: number) {
+/** Perspective camera; writes screen x, y and depth (larger = closer) into `out`. */
+function createCamera(viewport: Viewport3D, width: number, height: number) {
   const xCenter = (viewport.xMin + viewport.xMax) / 2;
   const yCenter = (viewport.yMin + viewport.yMax) / 2;
   const zCenter = (viewport.zMin + viewport.zMax) / 2;
@@ -86,8 +95,7 @@ function createProjector(viewport: Viewport3D, width: number, height: number) {
   const ySpan = Math.max(1e-9, viewport.yMax - viewport.yMin);
   const zSpan = Math.max(1e-9, viewport.zMax - viewport.zMin);
 
-  const maxSpan = Math.max(xSpan, ySpan, zSpan);
-  const normalize = 2 / maxSpan;
+  const normalize = 2 / Math.max(xSpan, ySpan, zSpan);
 
   const cosYaw = Math.cos(viewport.yaw);
   const sinYaw = Math.sin(viewport.yaw);
@@ -97,37 +105,189 @@ function createProjector(viewport: Viewport3D, width: number, height: number) {
   const cx = width / 2;
   const cy = height / 2;
   const scale = Math.min(width, height) * 0.68;
+  const distance = viewport.distance;
 
-  return (x: number, y: number, z: number): ScreenPoint | null => {
+  const project = (x: number, y: number, z: number, out: Float64Array, offset: number): boolean => {
     const nx = (x - xCenter) * normalize;
     const ny = (y - yCenter) * normalize;
     const nz = (z - zCenter) * normalize;
 
     const xYaw = nx * cosYaw - ny * sinYaw;
     const yYaw = nx * sinYaw + ny * cosYaw;
-    const zYaw = nz;
 
-    const yRot = yYaw * cosPitch - zYaw * sinPitch;
-    const zRot = yYaw * sinPitch + zYaw * cosPitch;
+    const yRot = yYaw * cosPitch - nz * sinPitch;
+    const zRot = yYaw * sinPitch + nz * cosPitch;
 
-    const distanceFromCamera = viewport.distance - zRot;
+    const distanceFromCamera = distance - zRot;
     if (distanceFromCamera <= 0.08) {
-      return null;
+      return false;
     }
 
-    const perspective = 1 / distanceFromCamera;
-
-    return {
-      px: cx + xYaw * perspective * scale,
-      py: cy - yRot * perspective * scale,
-      depth: zRot
-    };
+    const perspective = scale / distanceFromCamera;
+    out[offset] = cx + xYaw * perspective;
+    out[offset + 1] = cy - yRot * perspective;
+    out[offset + 2] = zRot;
+    return true;
   };
+
+  /** Lambert brightness of a world-space unit normal, two-sided. */
+  const brightness = (nx: number, ny: number, nz: number): number => {
+    const xYaw = nx * cosYaw - ny * sinYaw;
+    const yYaw = nx * sinYaw + ny * cosYaw;
+    const yRot = yYaw * cosPitch - nz * sinPitch;
+    const zRot = yYaw * sinPitch + nz * cosPitch;
+    return Math.abs(xYaw * LIGHT[0] + yRot * LIGHT[1] + zRot * LIGHT[2]);
+  };
+
+  return { project, brightness };
+}
+
+/** Projected vertices for a frame: screen x, screen y, depth (NaN when behind the camera). */
+class ScreenBuffer {
+  data = new Float64Array(3 * 4096);
+  count = 0;
+
+  reserve(extra: number) {
+    if ((this.count + extra) * 3 <= this.data.length) return;
+    let size = this.data.length * 2;
+    while (size < (this.count + extra) * 3) size *= 2;
+    const next = new Float64Array(size);
+    next.set(this.data.subarray(0, this.count * 3));
+    this.data = next;
+  }
+}
+
+const INDEX_BITS = 2 ** 21;
+const DEPTH_STEPS = 2 ** 31;
+
+/**
+ * A depth-sortable list of primitives that reference vertices in a ScreenBuffer. Everything lives in
+ * typed arrays so tens of thousands of faces per frame cost no per-face allocations.
+ */
+class DrawList {
+  depth = new Float64Array(1024);
+  first = new Uint32Array(1024);
+  /** 2 for a segment, 4 for a quad. */
+  size = new Uint8Array(1024);
+  style = new Uint32Array(1024);
+  verts = new Uint32Array(4096);
+  count = 0;
+  used = 0;
+  minDepth = Infinity;
+  maxDepth = -Infinity;
+
+  private grow() {
+    const capacity = this.depth.length * 2;
+    const grow = <T extends Float64Array | Uint32Array | Uint8Array>(array: T): T => {
+      const next = new (array.constructor as { new (n: number): T })(capacity);
+      next.set(array);
+      return next;
+    };
+    this.depth = grow(this.depth);
+    this.first = grow(this.first);
+    this.size = grow(this.size);
+    this.style = grow(this.style);
+  }
+
+  add2(a: number, b: number, depth: number, style: number) {
+    this.push(depth, style, 2);
+    this.verts[this.used++] = a;
+    this.verts[this.used++] = b;
+  }
+
+  add4(a: number, b: number, c: number, d: number, depth: number, style: number) {
+    this.push(depth, style, 4);
+    this.verts[this.used++] = a;
+    this.verts[this.used++] = b;
+    this.verts[this.used++] = c;
+    this.verts[this.used++] = d;
+  }
+
+  private push(depth: number, style: number, size: number) {
+    if (this.count === this.depth.length) this.grow();
+    if (this.used + size > this.verts.length) {
+      const next = new Uint32Array(this.verts.length * 2);
+      next.set(this.verts);
+      this.verts = next;
+    }
+    this.depth[this.count] = depth;
+    this.first[this.count] = this.used;
+    this.size[this.count] = size;
+    this.style[this.count] = style;
+    this.count += 1;
+    if (depth < this.minDepth) this.minDepth = depth;
+    if (depth > this.maxDepth) this.maxDepth = depth;
+  }
+
+  /** Back-to-front order. Packs (quantised depth, index) into one float so the sort is native and comparator-free. */
+  sortedOrder(): Uint32Array {
+    const order = new Uint32Array(this.count);
+    if (this.count >= INDEX_BITS) {
+      for (let index = 0; index < this.count; index += 1) order[index] = index;
+      const depth = this.depth;
+      return order.sort((a, b) => depth[a] - depth[b]);
+    }
+    const keys = new Float64Array(this.count);
+    const scale = (DEPTH_STEPS - 1) / Math.max(1e-12, this.maxDepth - this.minDepth);
+    for (let index = 0; index < this.count; index += 1) {
+      keys[index] = Math.floor((this.depth[index] - this.minDepth) * scale) * INDEX_BITS + index;
+    }
+    keys.sort();
+    for (let index = 0; index < this.count; index += 1) order[index] = keys[index] % INDEX_BITS;
+    return order;
+  }
+}
+
+function paint(ctx: CanvasRenderingContext2D, list: DrawList, screen: Float64Array, styles: DrawStyle[], dpr: number) {
+  const order = list.sortedOrder();
+  const verts = list.verts;
+  let current = -1;
+  let open = false;
+
+  const flush = () => {
+    if (!open) return;
+    const style = styles[current];
+    if (style.fill) ctx.fill();
+    if (style.stroke) ctx.stroke();
+    open = false;
+  };
+
+  for (let n = 0; n < order.length; n += 1) {
+    const index = order[n];
+    const styleIndex = list.style[index];
+    if (styleIndex !== current) {
+      flush();
+      current = styleIndex;
+      const style = styles[styleIndex];
+      if (style.fill) ctx.fillStyle = style.fill;
+      if (style.stroke) {
+        ctx.strokeStyle = style.stroke;
+        ctx.lineWidth = style.width;
+        ctx.setLineDash(style.dashed ? [8 * dpr, 6 * dpr] : []);
+      }
+    }
+    if (!open) {
+      ctx.beginPath();
+      open = true;
+    }
+    const first = list.first[index];
+    const size = list.size[index];
+    let v = verts[first] * 3;
+    ctx.moveTo(screen[v], screen[v + 1]);
+    for (let p = 1; p < size; p += 1) {
+      v = verts[first + p] * 3;
+      ctx.lineTo(screen[v], screen[v + 1]);
+    }
+    if (size > 2) ctx.closePath();
+  }
+
+  flush();
+  ctx.setLineDash([]);
 }
 
 function drawGraph3D(
   canvas: HTMLCanvasElement,
-  expressions: PreparedExpression3D[],
+  layers: Layer[],
   viewport: Viewport3D,
   settings: GraphSettings3D
 ) {
@@ -146,268 +306,134 @@ function drawGraph3D(
   ctx.fillStyle = color('--canvas-bg');
   ctx.fillRect(0, 0, width, height);
 
-  const project = createProjector(viewport, width, height);
-  const faces: RenderFace[] = [];
-  const segments: RenderSegment[] = [];
+  const { project, brightness } = createCamera(viewport, width, height);
+  const styles: DrawStyle[] = [];
+  const addStyle = (style: DrawStyle) => styles.push(style) - 1;
+  const lineStyle = ({ color: stroke, width: lineWidth, dashed }: SegmentStyle) =>
+    addStyle({ fill: null, stroke, width: lineWidth, dashed });
 
-  const pushSegment = (
-    ax: number,
-    ay: number,
-    az: number,
-    bx: number,
-    by: number,
-    bz: number,
-    style: SegmentStyle
-  ) => {
-    const a = project(ax, ay, az);
-    const b = project(bx, by, bz);
-    if (!a || !b) {
-      return;
-    }
+  // Translucent surfaces (z = f(x, y)) are painted first; everything else is depth-sorted together on top
+  // so curves, wireframes, axes and opaque surfaces occlude each other correctly.
+  const screen = new ScreenBuffer();
+  const translucent = new DrawList();
+  const sorted = new DrawList();
 
-    segments.push({
-      a,
-      b,
-      depth: (a.depth + b.depth) * 0.5,
-      style
-    });
+  const projectVertex = (x: number, y: number, z: number) => {
+    screen.reserve(1);
+    const offset = screen.count * 3;
+    if (!project(x, y, z, screen.data, offset)) screen.data[offset + 2] = Number.NaN;
+    return screen.count++;
   };
 
-  const pushFace = (p0: WorldPoint, p1: WorldPoint, p2: WorldPoint, p3: WorldPoint, fillStyle: string) => {
-    const q0 = project(p0.x, p0.y, p0.z);
-    const q1 = project(p1.x, p1.y, p1.z);
-    const q2 = project(p2.x, p2.y, p2.z);
-    const q3 = project(p3.x, p3.y, p3.z);
-
-    if (!q0 || !q1 || !q2 || !q3) {
-      return;
+  // Long guide lines are split so the depth sort can place each piece in front of or behind surfaces.
+  const pushGuide = (ax: number, ay: number, az: number, bx: number, by: number, bz: number, style: number, pieces: number) => {
+    let previous = projectVertex(ax, ay, az);
+    for (let piece = 1; piece <= pieces; piece += 1) {
+      const t = piece / pieces;
+      const next = projectVertex(ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t);
+      const d0 = screen.data[previous * 3 + 2];
+      const d1 = screen.data[next * 3 + 2];
+      if (d0 === d0 && d1 === d1) sorted.add2(previous, next, (d0 + d1) * 0.5, style);
+      previous = next;
     }
-
-    faces.push({
-      points: [q0, q1, q2, q3],
-      depth: (q0.depth + q1.depth + q2.depth + q3.depth) * 0.25,
-      fillStyle
-    });
   };
 
   if (settings.showGrid) {
-    const xTicks = buildTicks(viewport.xMin, viewport.xMax, 10);
-    const yTicks = buildTicks(viewport.yMin, viewport.yMax, 10);
-
-    const gridStyle: SegmentStyle = {
-      color: color('--graph-grid'),
-      width: 1 * dpr,
-      dashed: false
-    };
-
-    xTicks.forEach((xTick) => {
-      pushSegment(xTick, viewport.yMin, 0, xTick, viewport.yMax, 0, gridStyle);
+    const gridStyle = lineStyle({ color: color('--graph-grid'), width: 1 * dpr, dashed: false });
+    buildTicks(viewport.xMin, viewport.xMax, 10).forEach((xTick) => {
+      pushGuide(xTick, viewport.yMin, 0, xTick, viewport.yMax, 0, gridStyle, 16);
     });
-
-    yTicks.forEach((yTick) => {
-      pushSegment(viewport.xMin, yTick, 0, viewport.xMax, yTick, 0, gridStyle);
+    buildTicks(viewport.yMin, viewport.yMax, 10).forEach((yTick) => {
+      pushGuide(viewport.xMin, yTick, 0, viewport.xMax, yTick, 0, gridStyle, 16);
     });
   }
 
   if (settings.showBox) {
-    const boxStyle: SegmentStyle = {
-      color: color('--graph-box'),
-      width: 1 * dpr,
-      dashed: true
-    };
-
-    const x0 = viewport.xMin;
-    const x1 = viewport.xMax;
-    const y0 = viewport.yMin;
-    const y1 = viewport.yMax;
-    const z0 = viewport.zMin;
-    const z1 = viewport.zMax;
-
-    pushSegment(x0, y0, z0, x1, y0, z0, boxStyle);
-    pushSegment(x1, y0, z0, x1, y1, z0, boxStyle);
-    pushSegment(x1, y1, z0, x0, y1, z0, boxStyle);
-    pushSegment(x0, y1, z0, x0, y0, z0, boxStyle);
-
-    pushSegment(x0, y0, z1, x1, y0, z1, boxStyle);
-    pushSegment(x1, y0, z1, x1, y1, z1, boxStyle);
-    pushSegment(x1, y1, z1, x0, y1, z1, boxStyle);
-    pushSegment(x0, y1, z1, x0, y0, z1, boxStyle);
-
-    pushSegment(x0, y0, z0, x0, y0, z1, boxStyle);
-    pushSegment(x1, y0, z0, x1, y0, z1, boxStyle);
-    pushSegment(x1, y1, z0, x1, y1, z1, boxStyle);
-    pushSegment(x0, y1, z0, x0, y1, z1, boxStyle);
+    const boxStyle = lineStyle({ color: color('--graph-box'), width: 1 * dpr, dashed: true });
+    const xs = [viewport.xMin, viewport.xMax];
+    const ys = [viewport.yMin, viewport.yMax];
+    const zs = [viewport.zMin, viewport.zMax];
+    for (let corner = 0; corner < 8; corner += 1) {
+      const x = xs[corner & 1], y = ys[(corner >> 1) & 1], z = zs[(corner >> 2) & 1];
+      if (!(corner & 1)) pushGuide(x, y, z, xs[1], y, z, boxStyle, 8);
+      if (!(corner & 2)) pushGuide(x, y, z, x, ys[1], z, boxStyle, 8);
+      if (!(corner & 4)) pushGuide(x, y, z, x, y, zs[1], boxStyle, 8);
+    }
   }
 
   if (settings.showAxes) {
     const axisWidth = 1.8 * dpr;
-    pushSegment(viewport.xMin, 0, 0, viewport.xMax, 0, 0, {
-      color: color('--graph-x'),
-      width: axisWidth,
-      dashed: false
-    });
-    pushSegment(0, viewport.yMin, 0, 0, viewport.yMax, 0, {
-      color: color('--graph-y'),
-      width: axisWidth,
-      dashed: false
-    });
-    pushSegment(0, 0, viewport.zMin, 0, 0, viewport.zMax, {
-      color: color('--graph-z'),
-      width: axisWidth,
-      dashed: false
-    });
+    pushGuide(viewport.xMin, 0, 0, viewport.xMax, 0, 0, lineStyle({ color: color('--graph-x'), width: axisWidth, dashed: false }), 64);
+    pushGuide(0, viewport.yMin, 0, 0, viewport.yMax, 0, lineStyle({ color: color('--graph-y'), width: axisWidth, dashed: false }), 64);
+    pushGuide(0, 0, viewport.zMin, 0, 0, viewport.zMax, lineStyle({ color: color('--graph-z'), width: axisWidth, dashed: false }), 64);
   }
 
-  expressions.forEach((expr) => {
-    if (!expr.visible || !expr.evaluator || expr.error) {
-      return;
+  layers.forEach(({ expr, geometry }) => {
+    const { vertices, vertexCount, quads, quadCount, normals, lines, lineCount } = geometry;
+    if (!quadCount && !lineCount) return;
+
+    // Project every shared vertex once.
+    screen.reserve(vertexCount);
+    const base = screen.count;
+    const data = screen.data;
+    for (let v = 0; v < vertexCount; v += 1) {
+      const o = (base + v) * 3;
+      if (!project(vertices[v * 3], vertices[v * 3 + 1], vertices[v * 3 + 2], data, o)) data[o + 2] = Number.NaN;
     }
+    screen.count += vertexCount;
 
-    const xDomain = parseSurfaceDomainBounds(expr.domainXMin, expr.domainXMax, viewport.xMin, viewport.xMax);
-    const yDomain = parseSurfaceDomainBounds(expr.domainYMin, expr.domainYMax, viewport.yMin, viewport.yMax);
-
-    const xMin = Math.max(xDomain.min, viewport.xMin);
-    const xMax = Math.min(xDomain.max, viewport.xMax);
-    const yMin = Math.max(yDomain.min, viewport.yMin);
-    const yMax = Math.min(yDomain.max, viewport.yMax);
-
-    if (xMax <= xMin || yMax <= yMin) {
-      return;
-    }
-
-    const resolution = Math.max(12, Math.min(80, Math.round(Math.sqrt(expr.samples) * 1.35)));
-    const xCount = resolution;
-    const yCount = resolution;
-
-    const xStep = (xMax - xMin) / xCount;
-    const yStep = (yMax - yMin) / yCount;
-
-    const grid: Array<Array<WorldPoint | null>> = Array.from({ length: yCount + 1 }, () =>
-      Array.from({ length: xCount + 1 }, () => null)
-    );
-
-    for (let yi = 0; yi <= yCount; yi += 1) {
-      const y = yMin + yi * yStep;
-
-      for (let xi = 0; xi <= xCount; xi += 1) {
-        const x = xMin + xi * xStep;
-        const z = expr.evaluator(x, y);
-
-        if (z === null || !Number.isFinite(z) || Math.abs(z) > 1e7 || z < viewport.zMin || z > viewport.zMax) {
-          continue;
-        }
-
-        grid[yi][xi] = { x, y, z };
+    const addQuads = (list: DrawList, styleFor: (q: number) => number) => {
+      for (let q = 0; q < quadCount; q += 1) {
+        const a = base + quads[q * 4], b = base + quads[q * 4 + 1];
+        const c = base + quads[q * 4 + 2], d = base + quads[q * 4 + 3];
+        const depth = data[a * 3 + 2] + data[b * 3 + 2] + data[c * 3 + 2] + data[d * 3 + 2];
+        if (depth === depth) list.add4(a, b, c, d, depth * 0.25, styleFor(q));
       }
-    }
-
-    const style: SegmentStyle = {
-      color: expr.color,
-      width: expr.lineWidth * dpr,
-      dashed: expr.dashed
     };
 
-    const surfaceFill = rgbaFromHex(expr.color, expr.dashed ? 0.14 : 0.24);
-
-    for (let yi = 0; yi < yCount; yi += 1) {
-      for (let xi = 0; xi < xCount; xi += 1) {
-        const p00 = grid[yi][xi];
-        const p10 = grid[yi][xi + 1];
-        const p11 = grid[yi + 1][xi + 1];
-        const p01 = grid[yi + 1][xi];
-
-        if (!p00 || !p10 || !p11 || !p01) {
-          continue;
-        }
-
-        pushFace(p00, p10, p11, p01, surfaceFill);
-      }
+    if (expr.kind === 'surface') {
+      const fill = addStyle({ fill: rgbaFromHex(expr.color, expr.dashed ? 0.14 : 0.24), stroke: null, width: 0, dashed: false });
+      addQuads(translucent, () => fill);
+    } else if (quadCount && normals) {
+      // Shaded surfaces. Parametric faces are outlined with the wireframe; implicit faces are stroked in
+      // their own fill colour to hide anti-aliasing seams between neighbouring quads.
+      const implicit = expr.kind === 'implicit';
+      const alpha = implicit ? (expr.dashed ? 0.5 : 0.9) : (expr.dashed ? 0.3 : 0.62);
+      const firstStyle = styles.length;
+      shadedFills(expr.color, alpha).forEach((fill) => addStyle(implicit
+        ? { fill, stroke: fill, width: 0.6 * dpr, dashed: false }
+        : { fill, stroke: expr.color, width: expr.lineWidth * 0.6 * dpr, dashed: expr.dashed }));
+      addQuads(sorted, (q) => firstStyle
+        + Math.round(brightness(normals[q * 3], normals[q * 3 + 1], normals[q * 3 + 2]) * (SHADE_LEVELS - 1)));
+      return;
     }
 
-    for (let yi = 0; yi <= yCount; yi += 1) {
-      for (let xi = 0; xi < xCount; xi += 1) {
-        const a = grid[yi][xi];
-        const b = grid[yi][xi + 1];
-        if (!a || !b) {
-          continue;
-        }
-
-        pushSegment(a.x, a.y, a.z, b.x, b.y, b.z, style);
-      }
-    }
-
-    for (let xi = 0; xi <= xCount; xi += 1) {
-      for (let yi = 0; yi < yCount; yi += 1) {
-        const a = grid[yi][xi];
-        const b = grid[yi + 1][xi];
-        if (!a || !b) {
-          continue;
-        }
-
-        pushSegment(a.x, a.y, a.z, b.x, b.y, b.z, style);
-      }
+    const wire = lineStyle({ color: expr.color, width: expr.lineWidth * dpr, dashed: expr.dashed });
+    for (let l = 0; l < lineCount; l += 1) {
+      const a = base + lines[l * 2];
+      const b = base + lines[l * 2 + 1];
+      const depth = data[a * 3 + 2] + data[b * 3 + 2];
+      if (depth === depth) sorted.add2(a, b, depth * 0.5, wire);
     }
   });
 
-  faces.sort((a, b) => a.depth - b.depth);
-  faces.forEach((face) => {
-    ctx.fillStyle = face.fillStyle;
-    ctx.beginPath();
-    ctx.moveTo(face.points[0].px, face.points[0].py);
-    ctx.lineTo(face.points[1].px, face.points[1].py);
-    ctx.lineTo(face.points[2].px, face.points[2].py);
-    ctx.lineTo(face.points[3].px, face.points[3].py);
-    ctx.closePath();
-    ctx.fill();
-  });
-
-  segments.sort((a, b) => a.depth - b.depth);
-
-  let prevColor = '';
-  let prevWidth = -1;
-  let prevDashed: boolean | null = null;
-
-  segments.forEach((segment) => {
-    if (segment.style.color !== prevColor) {
-      ctx.strokeStyle = segment.style.color;
-      prevColor = segment.style.color;
-    }
-
-    if (segment.style.width !== prevWidth) {
-      ctx.lineWidth = segment.style.width;
-      prevWidth = segment.style.width;
-    }
-
-    if (segment.style.dashed !== prevDashed) {
-      ctx.setLineDash(segment.style.dashed ? [8 * dpr, 6 * dpr] : []);
-      prevDashed = segment.style.dashed;
-    }
-
-    ctx.beginPath();
-    ctx.moveTo(segment.a.px, segment.a.py);
-    ctx.lineTo(segment.b.px, segment.b.py);
-    ctx.stroke();
-  });
-
-  ctx.setLineDash([]);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  paint(ctx, translucent, screen.data, styles, dpr);
+  paint(ctx, sorted, screen.data, styles, dpr);
 
   if (settings.showAxes) {
     ctx.fillStyle = color('--text');
     ctx.font = `${12 * dpr}px Manrope, sans-serif`;
-
-    const xLabel = project(viewport.xMax, 0, 0);
-    const yLabel = project(0, viewport.yMax, 0);
-    const zLabel = project(0, 0, viewport.zMax);
-
-    if (xLabel) {
-      ctx.fillText('x', xLabel.px + 4 * dpr, xLabel.py + 4 * dpr);
-    }
-    if (yLabel) {
-      ctx.fillText('y', yLabel.px + 4 * dpr, yLabel.py + 4 * dpr);
-    }
-    if (zLabel) {
-      ctx.fillText('z', zLabel.px + 4 * dpr, zLabel.py - 4 * dpr);
-    }
+    const out = new Float64Array(3);
+    const labels: Array<[string, number, number, number, number]> = [
+      ['x', viewport.xMax, 0, 0, 4],
+      ['y', 0, viewport.yMax, 0, 4],
+      ['z', 0, 0, viewport.zMax, -4]
+    ];
+    labels.forEach(([text, x, y, z, dy]) => {
+      if (project(x, y, z, out, 0)) ctx.fillText(text, out[0] + 4 * dpr, out[1] + dy * dpr);
+    });
   }
 }
 
@@ -417,8 +443,50 @@ export default function GraphCanvas3D({ theme, expressions, viewport, settings, 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 640, height: 640 });
 
-  const draggingRef = useRef(false);
-  const lastPosRef = useRef({ x: 0, y: 0 });
+  const viewportRef = useRef(viewport);
+  const onChangeRef = useRef(onViewportChange);
+  viewportRef.current = viewport;
+  onChangeRef.current = onViewportChange;
+  const dragRef = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
+
+  // While the view is moving, very dense implicit meshes are swapped for a coarser one; full detail
+  // returns shortly after the motion stops.
+  const [moving, setMoving] = useState(false);
+  const settleTimerRef = useRef<number | null>(null);
+  const markMoving = (settleAfter: number | null) => {
+    if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
+    settleTimerRef.current = null;
+    setMoving(true);
+    if (settleAfter !== null) {
+      settleTimerRef.current = window.setTimeout(() => {
+        settleTimerRef.current = null;
+        setMoving(false);
+      }, settleAfter);
+    }
+  };
+  const markMovingRef = useRef(markMoving);
+  markMovingRef.current = markMoving;
+  useEffect(() => () => {
+    if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
+  }, []);
+
+  // Geometry depends on the expressions and the bounding box only, so camera moves reuse it.
+  const fullQuadCounts = useRef(new Map<string, number>());
+  const { xMin, xMax, yMin, yMax, zMin, zMax } = viewport;
+  const layers = useMemo<Layer[]>(() => {
+    const bounds = { xMin, xMax, yMin, yMax, zMin, zMax };
+    return expressions.map((expr) => {
+      const known = fullQuadCounts.current.get(expr.id);
+      if (moving && expr.kind === 'implicit' && known && known > INTERACTIVE_QUAD_BUDGET) {
+        // Quad count grows with the square of the resolution.
+        const detail = Math.max(0.2, Math.floor(Math.sqrt(INTERACTIVE_QUAD_BUDGET / known) * 20) / 20);
+        return { expr, geometry: geometryFor(expr, bounds, detail) };
+      }
+      const geometry = geometryFor(expr, bounds);
+      fullQuadCounts.current.set(expr.id, geometry.quadCount);
+      return { expr, geometry };
+    });
+  }, [expressions, xMin, xMax, yMin, yMax, zMin, zMax, moving]);
 
   useEffect(() => {
     const frame = frameRef.current;
@@ -430,7 +498,7 @@ export default function GraphCanvas3D({ theme, expressions, viewport, settings, 
       for (const entry of entries) {
         const width = Math.max(1, Math.round(entry.contentRect.width));
         const height = Math.max(1, Math.round(entry.contentRect.height));
-        setSize({ width, height });
+        setSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
       }
     });
 
@@ -449,63 +517,92 @@ export default function GraphCanvas3D({ theme, expressions, viewport, settings, 
     canvas.height = Math.round(size.height * dpr);
     canvas.style.width = `${size.width}px`;
     canvas.style.height = `${size.height}px`;
+  }, [size]);
 
-    drawGraph3D(canvas, expressions, viewport, settings);
-  }, [expressions, settings, size, viewport, theme]);
+  // Coalesce redraws to at most one per animation frame, however fast the viewport changes.
+  const latestRef = useRef({ layers, viewport, settings });
+  latestRef.current = { layers, viewport, settings };
+  const frameRequestRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const onMouseMove = (event: MouseEvent) => {
-      if (!draggingRef.current) {
-        return;
+    const canvas = canvasRef.current;
+    if (!canvas || frameRequestRef.current !== null) {
+      return;
+    }
+
+    frameRequestRef.current = requestAnimationFrame(() => {
+      frameRequestRef.current = null;
+      const latest = latestRef.current;
+      drawGraph3D(canvas, latest.layers, latest.viewport, latest.settings);
+    });
+  }, [layers, settings, size, viewport, theme]);
+
+  useEffect(() => () => {
+    if (frameRequestRef.current !== null) cancelAnimationFrame(frameRequestRef.current);
+    frameRequestRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      return;
+    }
+
+    // Registered natively so preventDefault works (React wheel listeners are passive).
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      markMovingRef.current(180);
+
+      const current = viewportRef.current;
+      const normalizedDelta = Math.max(-220, Math.min(220, normalizeWheelDelta(event, canvas.clientHeight)));
+      const factor = Math.exp(normalizedDelta * 0.00155);
+
+      if (event.shiftKey) {
+        onChangeRef.current(scaleBounds3D(current, factor, { x: true }));
+      } else if (event.altKey) {
+        onChangeRef.current(scaleBounds3D(current, factor, { y: true }));
+      } else if (event.ctrlKey || event.metaKey) {
+        onChangeRef.current(scaleBounds3D(current, factor, { z: true }));
+      } else {
+        onChangeRef.current(zoomCamera3D(current, factor));
       }
-
-      const dx = event.clientX - lastPosRef.current.x;
-      const dy = event.clientY - lastPosRef.current.y;
-      lastPosRef.current = { x: event.clientX, y: event.clientY };
-
-      onViewportChange(rotateViewport3D(viewport, dx * 0.009, -dy * 0.009));
     };
 
-    const onMouseUp = () => {
-      draggingRef.current = false;
-    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, []);
 
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-
-    return () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-    };
-  }, [onViewportChange, viewport]);
-
-  const onMouseDown = (event: ReactMouseEvent<HTMLCanvasElement>) => {
-    draggingRef.current = true;
-    lastPosRef.current = { x: event.clientX, y: event.clientY };
+  const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (event.button !== 0) return;
+    dragRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+    event.currentTarget.setPointerCapture(event.pointerId);
   };
 
-  const onWheel = (event: ReactWheelEvent<HTMLCanvasElement>) => {
-    event.preventDefault();
-
-    const normalizedDelta = Math.max(-220, Math.min(220, normalizeWheelDelta(event, size.height)));
-    const factor = Math.exp(normalizedDelta * 0.00155);
-
-    if (event.shiftKey) {
-      onViewportChange(scaleBounds3D(viewport, factor, { x: true }));
+  const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
       return;
     }
 
-    if (event.altKey) {
-      onViewportChange(scaleBounds3D(viewport, factor, { y: true }));
-      return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    if (!drag.moved) {
+      drag.moved = true;
+      markMoving(null);
     }
+    const next = rotateViewport3D(viewportRef.current, dx * 0.009, -dy * 0.009);
+    viewportRef.current = next;
+    onChangeRef.current(next);
+  };
 
-    if (event.ctrlKey || event.metaKey) {
-      onViewportChange(scaleBounds3D(viewport, factor, { z: true }));
-      return;
+  const onPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const drag = dragRef.current;
+    if (drag?.pointerId === event.pointerId) {
+      dragRef.current = null;
+      if (drag.moved) markMoving(120);
     }
-
-    onViewportChange(zoomCamera3D(viewport, factor));
   };
 
   return (
@@ -515,7 +612,8 @@ export default function GraphCanvas3D({ theme, expressions, viewport, settings, 
         ref={wrapperRef}
         style={{ width: `${size.width}px`, height: `${size.height}px` }}
       >
-        <canvas ref={canvasRef} onMouseDown={onMouseDown} onWheel={onWheel}
+        <canvas ref={canvasRef} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp} style={{ touchAction: 'none' }}
           aria-label="3D graph of the visible surfaces" aria-describedby="surface-description surface-expressions">
           <p id="surface-description">Interactive 3D surface graphing calculator for functions of x and y. Plot surfaces such
             as sin(x)*cos(y), rotate and zoom the view, and adjust axis bounds, domains, and colors.

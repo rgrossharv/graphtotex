@@ -3,6 +3,15 @@ import type { Expression3D, PreparedExpression3D } from '../types';
 import { renderMathPreview } from '../lib/formatting';
 import GraphIcon from './GraphIcon';
 
+type ParamField = 'paramMin' | 'paramMax' | 'param2Min' | 'param2Max';
+
+const KIND_NOUN: Record<PreparedExpression3D['kind'], string> = {
+  surface: 'surface',
+  implicit: 'implicit surface',
+  curve: 'curve',
+  parametric: 'parametric surface'
+};
+
 interface ExpressionRow3DProps {
   expression: PreparedExpression3D;
   index: number;
@@ -23,6 +32,9 @@ export default function ExpressionRow3D({
   onMoveDown
 }: ExpressionRow3DProps) {
   const [showSettings, setShowSettings] = useState(false);
+  const isParametric = expression.kind === 'curve' || expression.kind === 'parametric';
+  const paramNames = expression.paramVars.length ? expression.paramVars : ['t'];
+  const noun = KIND_NOUN[expression.kind] ?? 'surface';
 
   const previewHtml = useMemo(
     () => renderMathPreview(expression.latex, expression.normalizedInput || expression.rawInput),
@@ -35,7 +47,7 @@ export default function ExpressionRow3D({
         <span className="expr-number">{index + 1}</span>
         <button className={`swatch${expression.visible ? '' : ' is-hidden'}`} style={{ color: expression.color }}
           onClick={() => onChange(expression.id, { visible: !expression.visible })}
-          title={expression.visible ? 'Hide surface' : 'Show surface'}
+          title={expression.visible ? `Hide ${noun}` : `Show ${noun}`}
           aria-label={expression.visible ? `Hide surface ${index + 1}` : `Show surface ${index + 1}`}
           aria-pressed={expression.visible} />
       </div>
@@ -47,12 +59,12 @@ export default function ExpressionRow3D({
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
-          placeholder="Type z=f(x,y), e.g. sin(sqrt(x^2+y^2))"
+          placeholder="z=f(x,y), x^2+y^2+z^2=1, or (cos(t), sin(t), t)"
           value={expression.rawInput}
           onChange={(event) => onChange(expression.id, { rawInput: event.target.value })}
         />
         <div className="expr-actions">
-          <button className="icon-btn" onClick={() => setShowSettings((v) => !v)} title="Surface settings"
+          <button className="icon-btn" onClick={() => setShowSettings((v) => !v)} title={`${noun[0].toUpperCase()}${noun.slice(1)} settings`}
             aria-label={`Settings for surface ${index + 1}`} aria-expanded={showSettings} aria-controls={`${expression.id}-settings`}>
             <GraphIcon name="settings" />
           </button>
@@ -74,44 +86,70 @@ export default function ExpressionRow3D({
             <button className="icon-btn" onClick={() => onMoveUp(expression.id)} disabled={index === 0} title="Move up" aria-label="Move surface up"><GraphIcon name="up" /></button>
             <button className="icon-btn" onClick={() => onMoveDown(expression.id)} disabled={index === total - 1} title="Move down" aria-label="Move surface down"><GraphIcon name="down" /></button>
           </div>
+          {isParametric ? (
+            <>
+              {[
+                [`${paramNames[0]} min`, 'paramMin', '0'],
+                [`${paramNames[0]} max`, 'paramMax', '2pi'],
+                ...(paramNames.length > 1 ? [
+                  [`${paramNames[1]} min`, 'param2Min', '0'],
+                  [`${paramNames[1]} max`, 'param2Max', '2pi']
+                ] : [])
+              ].map(([label, field, placeholder]) => (
+                <label key={field}>
+                  {label}
+                  <input
+                    type="text"
+                    spellCheck={false}
+                    value={(expression[field as ParamField] as string | undefined) ?? ''}
+                    onChange={(event) => onChange(expression.id, { [field]: event.target.value })}
+                    placeholder={placeholder}
+                  />
+                </label>
+              ))}
+            </>
+          ) : (
+            <>
+            <label>
+              x min
+              <input
+                type="number"
+                value={expression.domainXMin}
+                onChange={(event) => onChange(expression.id, { domainXMin: event.target.value })}
+                placeholder="auto"
+              />
+            </label>
+            <label>
+              x max
+              <input
+                type="number"
+                value={expression.domainXMax}
+                onChange={(event) => onChange(expression.id, { domainXMax: event.target.value })}
+                placeholder="auto"
+              />
+            </label>
+            <label>
+              y min
+              <input
+                type="number"
+                value={expression.domainYMin}
+                onChange={(event) => onChange(expression.id, { domainYMin: event.target.value })}
+                placeholder="auto"
+              />
+            </label>
+            <label>
+              y max
+              <input
+                type="number"
+                value={expression.domainYMax}
+                onChange={(event) => onChange(expression.id, { domainYMax: event.target.value })}
+                placeholder="auto"
+              />
+            </label>
+            </>
+          )}
           <label>
-            x min
-            <input
-              type="number"
-              value={expression.domainXMin}
-              onChange={(event) => onChange(expression.id, { domainXMin: event.target.value })}
-              placeholder="auto"
-            />
-          </label>
-          <label>
-            x max
-            <input
-              type="number"
-              value={expression.domainXMax}
-              onChange={(event) => onChange(expression.id, { domainXMax: event.target.value })}
-              placeholder="auto"
-            />
-          </label>
-          <label>
-            y min
-            <input
-              type="number"
-              value={expression.domainYMin}
-              onChange={(event) => onChange(expression.id, { domainYMin: event.target.value })}
-              placeholder="auto"
-            />
-          </label>
-          <label>
-            y max
-            <input
-              type="number"
-              value={expression.domainYMax}
-              onChange={(event) => onChange(expression.id, { domainYMax: event.target.value })}
-              placeholder="auto"
-            />
-          </label>
-          <label>
-            Mesh ({expression.samples})
+            {expression.kind === 'curve' ? 'Samples' : 'Mesh'} ({expression.samples})
             <input
               type="range"
               min={80}
@@ -154,7 +192,7 @@ export default function ExpressionRow3D({
               checked={expression.dashed}
               onChange={(event) => onChange(expression.id, { dashed: event.target.checked })}
             />
-            Dashed wireframe
+            {expression.kind === 'curve' ? 'Dashed' : 'Dashed wireframe'}
           </label>
         </div>
       )}

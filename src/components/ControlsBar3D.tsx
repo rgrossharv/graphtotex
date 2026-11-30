@@ -90,6 +90,18 @@ export default function ControlsBar3D({
           <option value="saddle">Saddle</option>
           <option value="ripples">Circular ripples</option>
           <option value="mixed">Wave + bowl</option>
+          <optgroup label="Implicit">
+            <option value="sphere">Sphere</option>
+            <option value="implicit-torus">Torus</option>
+            <option value="hyperboloid">Hyperboloid</option>
+            <option value="gyroid">Gyroid</option>
+          </optgroup>
+          <optgroup label="Parametric">
+            <option value="param-sphere">Sphere (u, v)</option>
+            <option value="param-torus">Torus (u, v)</option>
+            <option value="helix">Helix (t)</option>
+            <option value="trefoil">Trefoil knot (t)</option>
+          </optgroup>
         </select>
       </label>
 

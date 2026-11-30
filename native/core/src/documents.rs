@@ -433,6 +433,22 @@ fn render(n: &Node, ctx: &mut Context, depth: usize) -> String {
         ctx.equations += 1;
         return format!("\n\\[{}\\]\n", render_math(n, ctx));
     }
+    if matches!(tag, "footnoteReference" | "endnoteReference") {
+        let (path, note_tag) = if tag == "footnoteReference" {
+            ("word/footnotes.xml", "footnote")
+        } else {
+            ctx.warn("Endnotes were converted to footnotes.");
+            ("word/endnotes.xml", "endnote")
+        };
+        if let Ok(notes) = get_xml(ctx, path) {
+            if let Some(note) = notes.children.iter().find(|c| c.tag == note_tag && c.attr("id") == n.attr("id")) {
+                let body = render(note, ctx, depth + 1);
+                return format!("\\footnote{{{}}}", body.trim());
+            }
+        }
+        ctx.warn("A referenced document note was missing.");
+        return String::new();
+    }
     if tag == "frame" || tag == "object" {
         let object = if tag == "object" { Some(n) } else { n.child("object") };
         if let Some(object) = object.filter(|o| !o.attr("href").is_empty()) {
@@ -677,7 +693,7 @@ pub fn convert_document(bytes: &[u8], format: &str) -> Result<DocumentResult, St
             let doc=get_xml(&ctx,"word/document.xml")?;
             if doc.find("drawing").is_some(){ctx.warn("Floating image positioning is normalized to inline figures.");}
             if doc.find("fldChar").is_some(){ctx.warn("Word fields use their saved display text; field logic is not reconstructed.");}
-            for tag in ["footnoteReference","endnoteReference","object","vMerge","ins"]{if doc.find(tag).is_some(){ctx.warn("Footnotes, embedded objects, tracked changes, or complex table features need manual review.");}}
+            for tag in ["object","vMerge","ins"]{if doc.find(tag).is_some(){ctx.warn("Footnotes, embedded objects, tracked changes, or complex table features need manual review.");}}
             let root=doc.child("body").ok_or("DOCX has no document body")?;render(root,&mut ctx,0)
         },
         "epub"=>{

@@ -60,7 +60,7 @@ function createExpression(input = ''): Expression {
   };
 }
 
-function createExpression3D(input = ''): Expression3D {
+function createExpression3D(input = '', patch: Partial<Expression3D> = {}): Expression3D {
   return {
     id: nextExpression3DId(),
     rawInput: input,
@@ -72,7 +72,12 @@ function createExpression3D(input = ''): Expression3D {
     domainXMin: '',
     domainXMax: '',
     domainYMin: '',
-    domainYMax: ''
+    domainYMax: '',
+    paramMin: '',
+    paramMax: '',
+    param2Min: '',
+    param2Max: '',
+    ...patch
   };
 }
 
@@ -104,6 +109,22 @@ function exampleExpressions3D(key: string): Expression3D[] {
       return [createExpression3D('sin(sqrt(x^2 + y^2))')];
     case 'mixed':
       return [createExpression3D('sin(x)*cos(y)'), createExpression3D('0.03*(x^2 + y^2)')];
+    case 'sphere':
+      return [createExpression3D('x^2 + y^2 + z^2 = 25')];
+    case 'implicit-torus':
+      return [createExpression3D('(sqrt(x^2 + y^2) - 6)^2 + z^2 = 4')];
+    case 'hyperboloid':
+      return [createExpression3D('x^2 + y^2 - z^2 = 4')];
+    case 'gyroid':
+      return [createExpression3D('sin(x)cos(y) + sin(y)cos(z) + sin(z)cos(x) = 0')];
+    case 'param-sphere':
+      return [createExpression3D('(5cos(u)sin(v), 5sin(u)sin(v), 5cos(v))', { param2Max: 'pi' })];
+    case 'param-torus':
+      return [createExpression3D('((6 + 2cos(v))cos(u), (6 + 2cos(v))sin(u), 2sin(v))')];
+    case 'helix':
+      return [createExpression3D('(6cos(t), 6sin(t), t/2)', { paramMin: '-6pi', paramMax: '6pi', lineWidth: 2.5 })];
+    case 'trefoil':
+      return [createExpression3D('(2(sin(t) + 2sin(2t)), 2(cos(t) - 2cos(2t)), -2sin(3t))', { lineWidth: 2.5 })];
     default:
       return INITIAL_EXPRESSIONS_3D;
   }
@@ -204,21 +225,14 @@ export default function App({ initialPage }: { initialPage?: Page }) {
   const preparedExpressions3D = useMemo<PreparedExpression3D[]>(
     () =>
       expressions3D.map((expr) => {
-        const parsed = prepareMath3D(expr.rawInput);
-        return {
-          ...expr,
-          normalizedInput: parsed.normalizedInput,
-          latex: parsed.latex,
-          error: parsed.error,
-          evaluator: parsed.evaluator,
-          node: parsed.node
-        };
+        return { ...expr, ...prepareMath3D(expr.rawInput) };
       }),
     [expressions3D]
   );
 
+  // Exports are generated only while the export dialog shows them, not on every keystroke.
   const tikzCode = useMemo(
-    () =>
+    () => !isTikzOpen || tikzMode !== '2d' ? '' :
       generateTikzExport({
         expressions: preparedExpressions,
         viewport: exportView.viewport,
@@ -227,11 +241,11 @@ export default function App({ initialPage }: { initialPage?: Page }) {
         aspectRatio: exportAspectRatio,
         axisScales: exportAxisScales2D
       }),
-    [preparedExpressions, settings, exportView.viewport, exportScale, exportAspectRatio, exportAxisScales2D]
+    [isTikzOpen, tikzMode, preparedExpressions, settings, exportView.viewport, exportScale, exportAspectRatio, exportAxisScales2D]
   );
 
   const tikzCode3D = useMemo(
-    () =>
+    () => !isTikzOpen || tikzMode !== '3d' ? '' :
       generateTikzExport3D({
         expressions: preparedExpressions3D,
         viewport: exportView.viewport3D,
@@ -241,7 +255,7 @@ export default function App({ initialPage }: { initialPage?: Page }) {
         equalAxes: exportEqualAxes,
         axisScales: exportAxisScales3D
       }),
-    [preparedExpressions3D, settings3D, exportView.viewport3D, exportScale, exportAspectRatio3D, exportEqualAxes, exportAxisScales3D]
+    [isTikzOpen, tikzMode, preparedExpressions3D, settings3D, exportView.viewport3D, exportScale, exportAspectRatio3D, exportEqualAxes, exportAxisScales3D]
   );
 
   const updateExpression = (id: string, patch: Partial<Expression>) => {

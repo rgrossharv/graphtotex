@@ -1,12 +1,13 @@
 import {
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent
 } from 'react';
 import type { GraphSettings3D, PreparedExpression3D, Viewport3D } from '../types';
-import { geometryFor, type ExpressionGeometry } from '../lib/geometry3d';
+import { requestGeometry, type ExpressionGeometry } from '../lib/geometry3d';
 import { buildTicks } from '../lib/viewport';
 import { rotateViewport3D, scaleBounds3D, zoomCamera3D } from '../lib/viewport3d';
 
@@ -38,12 +39,24 @@ interface Layer {
   geometry: ExpressionGeometry;
 }
 
-const SHADE_LEVELS = 16;
+/** Shading steps: diffuse brightness levels times specular highlight levels. */
+const DIFFUSE_LEVELS = 32;
+const SPECULAR_LEVELS = 8;
+const EMPTY_GEOMETRY: ExpressionGeometry = {
+  vertices: new Float64Array(0), vertexCount: 0, quads: new Uint32Array(0), quadCount: 0,
+  normals: null, lines: new Uint32Array(0), lineCount: 0
+};
 /** Above this many implicit quads, a coarser mesh is drawn while the view moves. */
 const INTERACTIVE_QUAD_BUDGET = 14000;
 // Light from the upper left, slightly toward the viewer, in view space (x right, y up, z toward camera).
 const LIGHT = (() => {
   const v = [-0.35, 0.55, 0.76];
+  const length = Math.hypot(v[0], v[1], v[2]);
+  return v.map((c) => c / length);
+})();
+// Blinn half-vector between the light and the viewer (who looks along -z in view space).
+const HALF = (() => {
+  const v = [LIGHT[0], LIGHT[1], LIGHT[2] + 1];
   const length = Math.hypot(v[0], v[1], v[2]);
   return v.map((c) => c / length);
 })();
@@ -64,13 +77,19 @@ function rgbaFromHex(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+/** Fill colours indexed by diffuse level * SPECULAR_LEVELS + specular level. */
 function shadedFills(hex: string, alpha: number): string[] {
   const { r, g, b } = hexToRgb(hex);
-  return Array.from({ length: SHADE_LEVELS }, (_, level) => {
-    const factor = 0.38 + 0.72 * (level / (SHADE_LEVELS - 1));
-    const c = (value: number) => Math.min(255, Math.round(value * factor));
-    return `rgba(${c(r)}, ${c(g)}, ${c(b)}, ${alpha})`;
-  });
+  const fills: string[] = [];
+  for (let d = 0; d < DIFFUSE_LEVELS; d += 1) {
+    const factor = 0.3 + 0.8 * (d / (DIFFUSE_LEVELS - 1));
+    for (let s = 0; s < SPECULAR_LEVELS; s += 1) {
+      const highlight = 0.2 * (s / (SPECULAR_LEVELS - 1));
+      const c = (value: number) => Math.min(255, Math.round(value * factor * (1 - highlight) + 255 * highlight));
+      fills.push(`rgba(${c(r)}, ${c(g)}, ${c(b)}, ${alpha})`);
+    }
+  }
+  return fills;
 }
 
 function normalizeWheelDelta(event: WheelEvent, height: number): number {
@@ -130,16 +149,24 @@ function createCamera(viewport: Viewport3D, width: number, height: number) {
     return true;
   };
 
-  /** Lambert brightness of a world-space unit normal, two-sided. */
-  const brightness = (nx: number, ny: number, nz: number): number => {
+  /**
+   * Shade index for a world-space unit normal: diffuse level * SPECULAR_LEVELS + specular level.
+   * Normals are turned toward the viewer first, so either side of a surface is lit.
+   */
+  const shade = (nx: number, ny: number, nz: number): number => {
     const xYaw = nx * cosYaw - ny * sinYaw;
     const yYaw = nx * sinYaw + ny * cosYaw;
-    const yRot = yYaw * cosPitch - nz * sinPitch;
-    const zRot = yYaw * sinPitch + nz * cosPitch;
-    return Math.abs(xYaw * LIGHT[0] + yRot * LIGHT[1] + zRot * LIGHT[2]);
+    let vx = xYaw;
+    let vy = yYaw * cosPitch - nz * sinPitch;
+    let vz = yYaw * sinPitch + nz * cosPitch;
+    if (vz < 0) { vx = -vx; vy = -vy; vz = -vz; }
+    const diffuse = Math.max(0, vx * LIGHT[0] + vy * LIGHT[1] + vz * LIGHT[2]);
+    const specular = Math.max(0, vx * HALF[0] + vy * HALF[1] + vz * HALF[2]) ** 8;
+    return Math.round(diffuse * (DIFFUSE_LEVELS - 1)) * SPECULAR_LEVELS
+      + Math.min(SPECULAR_LEVELS - 1, Math.round(specular * (SPECULAR_LEVELS - 1)));
   };
 
-  return { project, brightness };
+  return { project, shade };
 }
 
 /** Projected vertices for a frame: screen x, screen y, depth (NaN when behind the camera). */
@@ -306,7 +333,7 @@ function drawGraph3D(
   ctx.fillStyle = color('--canvas-bg');
   ctx.fillRect(0, 0, width, height);
 
-  const { project, brightness } = createCamera(viewport, width, height);
+  const { project, shade } = createCamera(viewport, width, height);
   const styles: DrawStyle[] = [];
   const addStyle = (style: DrawStyle) => styles.push(style) - 1;
   const lineStyle = ({ color: stroke, width: lineWidth, dashed }: SegmentStyle) =>
@@ -382,12 +409,22 @@ function drawGraph3D(
     }
     screen.count += vertexCount;
 
+    // On closed surfaces quads are wound counter-clockwise seen from outside, which is clockwise in
+    // screen space (y points down); anything else faces away and is always hidden, so skip it.
+    const cull = geometry.closed === true;
     const addQuads = (list: DrawList, styleFor: (q: number) => number) => {
       for (let q = 0; q < quadCount; q += 1) {
         const a = base + quads[q * 4], b = base + quads[q * 4 + 1];
         const c = base + quads[q * 4 + 2], d = base + quads[q * 4 + 3];
         const depth = data[a * 3 + 2] + data[b * 3 + 2] + data[c * 3 + 2] + data[d * 3 + 2];
-        if (depth === depth) list.add4(a, b, c, d, depth * 0.25, styleFor(q));
+        if (depth !== depth) continue;
+        if (cull) {
+          const ax = data[a * 3], ay = data[a * 3 + 1], bx = data[b * 3], by = data[b * 3 + 1];
+          const cx = data[c * 3], cy = data[c * 3 + 1], dx = data[d * 3], dy = data[d * 3 + 1];
+          // Twice the signed area, from the cross product of the diagonals.
+          if ((cx - ax) * (dy - by) - (cy - ay) * (dx - bx) >= 0) continue;
+        }
+        list.add4(a, b, c, d, depth * 0.25, styleFor(q));
       }
     };
 
@@ -395,16 +432,15 @@ function drawGraph3D(
       const fill = addStyle({ fill: rgbaFromHex(expr.color, expr.dashed ? 0.14 : 0.24), stroke: null, width: 0, dashed: false });
       addQuads(translucent, () => fill);
     } else if (quadCount && normals) {
-      // Shaded surfaces. Parametric faces are outlined with the wireframe; implicit faces are stroked in
-      // their own fill colour to hide anti-aliasing seams between neighbouring quads.
+      // Shaded surfaces. Parametric faces are outlined with the wireframe. Implicit surfaces are opaque
+      // and stroked in their own fill colour, which hides anti-aliasing seams between neighbouring quads.
       const implicit = expr.kind === 'implicit';
-      const alpha = implicit ? (expr.dashed ? 0.5 : 0.9) : (expr.dashed ? 0.3 : 0.62);
+      const alpha = implicit ? (expr.dashed ? 0.55 : 1) : (expr.dashed ? 0.3 : 0.62);
       const firstStyle = styles.length;
       shadedFills(expr.color, alpha).forEach((fill) => addStyle(implicit
-        ? { fill, stroke: fill, width: 0.6 * dpr, dashed: false }
+        ? { fill, stroke: fill, width: 0.75 * dpr, dashed: false }
         : { fill, stroke: expr.color, width: expr.lineWidth * 0.6 * dpr, dashed: expr.dashed }));
-      addQuads(sorted, (q) => firstStyle
-        + Math.round(brightness(normals[q * 3], normals[q * 3 + 1], normals[q * 3 + 2]) * (SHADE_LEVELS - 1)));
+      addQuads(sorted, (q) => firstStyle + shade(normals[q * 3], normals[q * 3 + 1], normals[q * 3 + 2]));
       return;
     }
 
@@ -471,22 +507,32 @@ export default function GraphCanvas3D({ theme, expressions, viewport, settings, 
   }, []);
 
   // Geometry depends on the expressions and the bounding box only, so camera moves reuse it.
+  // Implicit surfaces are meshed in a worker: while a new mesh is built the last one stays on screen,
+  // and `meshesReady` re-runs this when it arrives.
   const fullQuadCounts = useRef(new Map<string, number>());
+  const lastShown = useRef(new Map<string, ExpressionGeometry>());
+  const [meshVersion, meshesReady] = useReducer((count: number) => count + 1, 0);
   const { xMin, xMax, yMin, yMax, zMin, zMax } = viewport;
   const layers = useMemo<Layer[]>(() => {
     const bounds = { xMin, xMax, yMin, yMax, zMin, zMax };
     return expressions.map((expr) => {
       const known = fullQuadCounts.current.get(expr.id);
+      let detail = 1;
       if (moving && expr.kind === 'implicit' && known && known > INTERACTIVE_QUAD_BUDGET) {
         // Quad count grows with the square of the resolution.
-        const detail = Math.max(0.2, Math.floor(Math.sqrt(INTERACTIVE_QUAD_BUDGET / known) * 20) / 20);
-        return { expr, geometry: geometryFor(expr, bounds, detail) };
+        detail = Math.max(0.2, Math.floor(Math.sqrt(INTERACTIVE_QUAD_BUDGET / known) * 20) / 20);
       }
-      const geometry = geometryFor(expr, bounds);
-      fullQuadCounts.current.set(expr.id, geometry.quadCount);
+      const geometry = requestGeometry(expr, bounds, detail, meshesReady);
+      if (!geometry) {
+        const previous = lastShown.current.get(expr.id);
+        return { expr, geometry: previous ?? EMPTY_GEOMETRY };
+      }
+      if (detail === 1) fullQuadCounts.current.set(expr.id, geometry.quadCount);
+      lastShown.current.set(expr.id, geometry);
       return { expr, geometry };
     });
-  }, [expressions, xMin, xMax, yMin, yMax, zMin, zMax, moving]);
+    // meshVersion: a worker mesh arrived and the cache can now answer.
+  }, [expressions, xMin, xMax, yMin, yMax, zMin, zMax, moving, meshVersion]);
 
   useEffect(() => {
     const frame = frameRef.current;

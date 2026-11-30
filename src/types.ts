@@ -94,6 +94,8 @@ export interface PreparedExpression3D extends Expression3D {
   node: MathNode | null;
   paramNodes: [MathNode, MathNode, MathNode] | null;
   paramDefaults?: Array<'angle' | 'halfAngle' | 'z' | 'radius'>;
+  /** Function body of (x, y, z) for implicit surfaces, meshed in a Web Worker. */
+  implicitSource?: string | null;
 }
 
 export interface Point {

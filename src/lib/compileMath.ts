@@ -31,7 +31,18 @@ const JS_FUNCTIONS: Record<string, string> = {
   log10: 'Math.log10'
 };
 
-/** Translate a validated mathjs tree into plain JavaScript. Returns null for anything unexpected. */
+/**
+ * mathjs's default equality test (nearlyEqual with relative tolerance 1e-12, absolute 1e-15; equal
+ * infinities match, NaN matches nothing). Inlined so worker sources stay self-contained.
+ */
+const NEAR = '((p,q)=>p===q||(isFinite(p)&&isFinite(q)&&Math.abs(p-q)<=Math.max(1e-12*Math.max(Math.abs(p),Math.abs(q)),1e-15)))';
+/** mathjs mod: x - y * floor(x / y) with mathjs's tolerant floor, and mod(x, 0) = x. */
+const MOD = `((p,q)=>{if(q===0)return p;const v=p/q,f=Math.floor(v),r=Math.round(v);return p-q*(f!==r&&${NEAR}(v,r)&&!${NEAR}(v,f)?r:f);})`;
+
+/**
+ * Translate a validated mathjs tree into plain JavaScript, or null when it uses something without an
+ * exact JavaScript equivalent (factorial, non-numeric constants); callers then fall back to mathjs.
+ */
 function toJs(node: MathNode, vars: Set<string>): string | null {
   switch (node.type) {
     case 'ParenthesisNode':
@@ -60,8 +71,30 @@ function toJs(node: MathNode, vars: Set<string>): string | null {
         case 'multiply': return args.length === 2 ? `(${a}*${b})` : null;
         case 'divide': return args.length === 2 ? `(${a}/${b})` : null;
         case 'pow': return args.length === 2 ? `Math.pow(${a},${b})` : null;
+        // mathjs mod is floored (the sign follows the divisor) and mod(x, 0) is x.
+        case 'mod': return args.length === 2 ? `${MOD}(${a},${b})` : null;
+        // Comparisons and logic give 1 or 0, so tricks like (x > 0) * x work.
+        // mathjs compares with a relative tolerance, matched here.
+        case 'equal': return args.length === 2 ? `(+${NEAR}(${a},${b}))` : null;
+        case 'unequal': return args.length === 2 ? `(+!${NEAR}(${a},${b}))` : null;
+        case 'larger': return args.length === 2 ? `((p,q)=>+(p>q&&!${NEAR}(p,q)))(${a},${b})` : null;
+        case 'largerEq': return args.length === 2 ? `((p,q)=>+(p>q||${NEAR}(p,q)))(${a},${b})` : null;
+        case 'smaller': return args.length === 2 ? `((p,q)=>+(p<q&&!${NEAR}(p,q)))(${a},${b})` : null;
+        case 'smallerEq': return args.length === 2 ? `((p,q)=>+(p<q||${NEAR}(p,q)))(${a},${b})` : null;
+        case 'and': return args.length === 2 ? `(+(!!${a}&&!!${b}))` : null;
+        case 'or': return args.length === 2 ? `(+(!!${a}||!!${b}))` : null;
+        case 'xor': return args.length === 2 ? `(+(!!${a}!==!!${b}))` : null;
+        case 'not': return args.length === 1 ? `(+!${a})` : null;
         default: return null;
       }
+    }
+    case 'ConditionalNode': {
+      const conditional = node as unknown as { condition: MathNode; trueExpr: MathNode; falseExpr: MathNode };
+      const condition = toJs(conditional.condition, vars);
+      const whenTrue = toJs(conditional.trueExpr, vars);
+      const whenFalse = toJs(conditional.falseExpr, vars);
+      return condition === null || whenTrue === null || whenFalse === null ? null
+        : `(${condition}?${whenTrue}:${whenFalse})`;
     }
     case 'FunctionNode': {
       const fn = node as unknown as { fn: { name?: string }; args: MathNode[] };
@@ -86,6 +119,11 @@ function toJs(node: MathNode, vars: Set<string>): string | null {
  * magnitude faster than mathjs evaluation, which matters for implicit surfaces (~10^5–10^6 samples).
  * Results that are not finite real numbers come back as NaN.
  */
+/** The plain JavaScript expression for a validated node in terms of `vars`, or null if unsupported. */
+export function compileSource(node: MathNode, vars: string[]): string | null {
+  return toJs(node, new Set(vars));
+}
+
 export function compileRaw(node: MathNode, vars: string[]): RawFn {
   const source = toJs(node, new Set(vars));
   if (source) {

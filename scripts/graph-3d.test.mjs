@@ -162,3 +162,48 @@ test('TikZ export writes polar surfaces with their default ranges', () => {
   assert.match(code, /domain=0:6\.28\d*, y domain=-10:10/);
   assert.match(code, /cos\(deg\(x\)\)/);
 });
+
+test('implicit vertices are snapped onto the surface', () => {
+  for (const [input, residual] of [['x^2+y^2+z^2=25', (x, y, z) => Math.hypot(x, y, z) - 5],
+    ['(sqrt(x^2+y^2)-6)^2+z^2=4', (x, y, z) => Math.hypot(Math.hypot(x, y) - 6, z) - 2]]) {
+    const mesh = geometryFor(row(input), viewport);
+    let worst = 0;
+    for (let o = 0; o < mesh.vertices.length; o += 3) worst = Math.max(worst, Math.abs(residual(...mesh.vertices.slice(o, o + 3))));
+    assert.ok(worst < 1e-4, `${input}: max distance from surface ${worst}`);
+  }
+});
+
+test('closed implicit surfaces face outward so back faces can be culled; open ones are not culled', () => {
+  const sphere = geometryFor(row('x^2+y^2+z^2=25'), viewport);
+  assert.equal(sphere.closed, true);
+  for (let q = 0; q < sphere.quadCount; q += 1) {
+    const [a, b, c, d] = [0, 1, 2, 3].map((k) => sphere.quads[q * 4 + k] * 3);
+    const v = (i) => sphere.vertices.slice(i, i + 3);
+    const centre = [0, 1, 2].map((k) => (v(a)[k] + v(b)[k] + v(c)[k] + v(d)[k]) / 4);
+    const n = sphere.normals.slice(q * 3, q * 3 + 3);
+    assert.ok(n[0] * centre[0] + n[1] * centre[1] + n[2] * centre[2] > 0, 'normal points outward');
+    const p = [0, 1, 2].map((k) => v(c)[k] - v(a)[k]);
+    const r = [0, 1, 2].map((k) => v(d)[k] - v(b)[k]);
+    const cross = [p[1] * r[2] - p[2] * r[1], p[2] * r[0] - p[0] * r[2], p[0] * r[1] - p[1] * r[0]];
+    assert.ok(cross[0] * n[0] + cross[1] * n[1] + cross[2] * n[2] > 0, 'winding matches the normal');
+  }
+  assert.equal(geometryFor(row('sin(x)cos(y) + sin(y)cos(z) + sin(z)cos(x) = 0'), viewport).closed, false);
+  assert.equal(geometryFor(row('x^2+y^2+z^2=400'), viewport).closed, false, 'a sphere cut by the box is open');
+});
+
+test('the worker source computes the same field as the main-thread evaluator', () => {
+  for (const input of ['x^2+y^2+z^2=1', 'sin(x)cos(y) = z/3', '(r - 6)^2 + z^2 = 4', 'phi = pi/4 + 0*rho']) {
+    const parsed = prepareMath3D(input);
+    assert.ok(parsed.implicitSource, input);
+    const f = new Function('x', 'y', 'z', `"use strict"; ${parsed.implicitSource}`);
+    for (const [x, y, z] of [[0.3, -1.2, 2], [4, 0.5, -3], [-2, -2, 0.7]]) {
+      assert.equal(f(x, y, z), parsed.implicitEvaluator(x, y, z), `${input} at ${x},${y},${z}`);
+    }
+  }
+});
+
+test('the lowest mesh setting gives a coarse but valid implicit mesh', () => {
+  const coarse = geometryFor(row('x^2+y^2+z^2=25', { samples: 20 }), viewport);
+  const fine = geometryFor(row('x^2+y^2+z^2=25'), viewport);
+  assert.ok(coarse.quadCount > 50 && coarse.quadCount < fine.quadCount / 4, `${coarse.quadCount} vs ${fine.quadCount}`);
+});

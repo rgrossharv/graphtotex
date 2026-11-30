@@ -162,7 +162,7 @@ export default function ExpressionRow3D({
             {expression.kind === 'curve' ? 'Samples' : 'Mesh'} ({expression.samples})
             <input
               type="range"
-              min={80}
+              min={20}
               max={4200}
               step={10}
               value={expression.samples}

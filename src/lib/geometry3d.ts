@@ -1,14 +1,10 @@
 import type { PreparedExpression3D, Viewport3D } from '../types';
 import { parseParamRange, parseSurfaceDomainBounds } from './mathParser3d';
+import { meshImplicit, type Bounds3D } from './implicitMesh';
 
-export interface Bounds3D {
-  xMin: number;
-  xMax: number;
-  yMin: number;
-  yMax: number;
-  zMin: number;
-  zMax: number;
-}
+export { meshImplicit };
+export type { Bounds3D };
+
 
 /**
  * World-space geometry for one expression. It depends only on the expression and the viewport bounds,
@@ -26,6 +22,8 @@ export interface ExpressionGeometry {
   /** Two vertex indices per line segment. */
   lines: Uint32Array;
   lineCount: number;
+  /** Closed implicit surfaces: quads face outward, so back faces can be skipped when drawing. */
+  closed?: boolean;
 }
 
 const EMPTY: ExpressionGeometry = {
@@ -57,37 +55,12 @@ class GrowableIndices {
   }
 }
 
-class GrowableArray {
-  data: Float64Array;
-  length = 0;
-  constructor(capacity = 1024) {
-    this.data = new Float64Array(capacity);
-  }
-  reserve(extra: number) {
-    if (this.length + extra <= this.data.length) return;
-    let size = this.data.length * 2;
-    while (size < this.length + extra) size *= 2;
-    const next = new Float64Array(size);
-    next.set(this.data.subarray(0, this.length));
-    this.data = next;
-  }
-  push3(a: number, b: number, c: number) {
-    this.reserve(3);
-    this.data[this.length++] = a;
-    this.data[this.length++] = b;
-    this.data[this.length++] = c;
-  }
-  trimmed() {
-    return this.data.slice(0, this.length);
-  }
-}
-
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
-export const surfaceResolution = (samples: number) => clamp(Math.round(Math.sqrt(samples) * 1.35), 12, 80);
-export const parametricSurfaceResolution = (samples: number) => clamp(Math.round(Math.sqrt(samples) * 2.2), 12, 140);
-export const curveResolution = (samples: number) => clamp(Math.round(samples * 4), 64, 16000);
-export const implicitResolution = (samples: number) => clamp(Math.round(Math.sqrt(samples) * 3.2), 16, 100);
+export const surfaceResolution = (samples: number) => clamp(Math.round(Math.sqrt(samples) * 1.35), 6, 80);
+export const parametricSurfaceResolution = (samples: number) => clamp(Math.round(Math.sqrt(samples) * 2.2), 8, 140);
+export const curveResolution = (samples: number) => clamp(Math.round(samples * 4), 40, 16000);
+export const implicitResolution = (samples: number) => clamp(Math.round(Math.sqrt(samples) * 3.8), 12, 100);
 
 function inBox(b: Bounds3D, x: number, y: number, z: number) {
   return x >= b.xMin && x <= b.xMax && y >= b.yMin && y <= b.yMax && z >= b.zMin && z <= b.zMax;
@@ -265,139 +238,6 @@ function buildCurve(expr: PreparedExpression3D, b: Bounds3D): ExpressionGeometry
   return { ...EMPTY, vertices, vertexCount: n + 1, lines: data, lineCount: data.length / 2 };
 }
 
-/**
- * Surface nets over a regular grid: one vertex per cell the surface crosses (the mean of its edge
- * crossings) and one quad per crossed grid edge. Produces a smooth, well-shaped quad mesh with far
- * fewer faces than marching tetrahedra.
- */
-function surfaceNets(
-  f: (x: number, y: number, z: number) => number,
-  b: Bounds3D,
-  resolution: number
-): { vertices: Float64Array; quads: Uint32Array; bbox: Bounds3D | null; cell: number[] } {
-  const spans = [b.xMax - b.xMin, b.yMax - b.yMin, b.zMax - b.zMin];
-  const maxSpan = Math.max(...spans);
-  const [nx, ny, nz] = spans.map((span) => Math.max(2, Math.round((resolution * span) / maxSpan)));
-  const dx = spans[0] / nx, dy = spans[1] / ny, dz = spans[2] / nz;
-  const sx = nx + 1, sy = ny + 1, sz = nz + 1;
-  const sxy = sx * sy;
-  const total = sxy * sz;
-  const values = new Float64Array(total);
-
-  const xs = new Float64Array(sx);
-  const ys = new Float64Array(sy);
-  for (let i = 0; i < sx; i += 1) xs[i] = b.xMin + i * dx;
-  for (let j = 0; j < sy; j += 1) ys[j] = b.yMin + j * dy;
-
-  let offset = 0;
-  for (let k = 0; k < sz; k += 1) {
-    const z = b.zMin + k * dz;
-    for (let j = 0; j < sy; j += 1) {
-      const y = ys[j];
-      for (let i = 0; i < sx; i += 1) values[offset++] = f(xs[i], y, z);
-    }
-  }
-
-  // Valid crossings on grid edges, one array per axis indexed by the edge's lower point.
-  // The midpoint test rejects sign changes caused by poles (e.g. 1/x) rather than zeros.
-  const steps = [1, sx, sxy];
-  const deltas = [[dx, 0, 0], [0, dy, 0], [0, 0, dz]];
-  const crossing = [new Float32Array(total), new Float32Array(total), new Float32Array(total)];
-  for (let axis = 0; axis < 3; axis += 1) {
-    const step = steps[axis];
-    const cross = crossing[axis];
-    cross.fill(-1);
-    const [ex, ey, ez] = deltas[axis];
-    for (let k = 0; k < sz; k += 1) {
-      if (axis === 2 && k === nz) continue;
-      for (let j = 0; j < sy; j += 1) {
-        if (axis === 1 && j === ny) continue;
-        const row = k * sxy + j * sx;
-        for (let i = 0; i < sx; i += 1) {
-          if (axis === 0 && i === nx) continue;
-          const index = row + i;
-          const v0 = values[index];
-          const v1 = values[index + step];
-          if (!((v0 > 0) !== (v1 > 0)) || Number.isNaN(v0) || Number.isNaN(v1)) continue;
-          const t = v0 / (v0 - v1);
-          const mid = f(xs[i] + ex * 0.5, ys[j] + ey * 0.5, b.zMin + k * dz + ez * 0.5);
-          if (!Number.isFinite(mid)) continue;
-          // Near a real zero the midpoint moves toward 0; across a pole it grows past its own side.
-          const sameSide = (mid > 0) === (v0 > 0) ? v0 : v1;
-          if (Math.abs(mid) > 2 * Math.abs(sameSide) + 1e-12) continue;
-          cross[index] = t;
-        }
-      }
-    }
-  }
-
-  // One vertex per crossed cell.
-  const cellIndex = new Int32Array(nx * ny * nz).fill(-1);
-  const vertices = new GrowableArray(4096);
-  let bxMin = Infinity, byMin = Infinity, bzMin = Infinity;
-  let bxMax = -Infinity, byMax = -Infinity, bzMax = -Infinity;
-
-  for (let k = 0; k < nz; k += 1) {
-    for (let j = 0; j < ny; j += 1) {
-      for (let i = 0; i < nx; i += 1) {
-        const base = k * sxy + j * sx + i;
-        let cx = 0, cy = 0, cz = 0, count = 0;
-        for (let a = 0; a < 2; a += 1) {
-          for (let c = 0; c < 2; c += 1) {
-            let t = crossing[0][base + a * sx + c * sxy];
-            if (t >= 0) { cx += i + t; cy += j + a; cz += k + c; count += 1; }
-            t = crossing[1][base + a + c * sxy];
-            if (t >= 0) { cx += i + a; cy += j + t; cz += k + c; count += 1; }
-            t = crossing[2][base + a + c * sx];
-            if (t >= 0) { cx += i + a; cy += j + c; cz += k + t; count += 1; }
-          }
-        }
-        if (!count) continue;
-        const x = b.xMin + (cx / count) * dx;
-        const y = b.yMin + (cy / count) * dy;
-        const z = b.zMin + (cz / count) * dz;
-        cellIndex[k * nx * ny + j * nx + i] = vertices.length / 3;
-        vertices.push3(x, y, z);
-        if (x < bxMin) bxMin = x; if (x > bxMax) bxMax = x;
-        if (y < byMin) byMin = y; if (y > byMax) byMax = y;
-        if (z < bzMin) bzMin = z; if (z > bzMax) bzMax = z;
-      }
-    }
-  }
-
-  const quads = new GrowableIndices(Math.max(1024, vertices.length * 2));
-  const cellAt = (i: number, j: number, k: number) => cellIndex[k * nx * ny + j * nx + i];
-  const emit = (c0: number, c1: number, c2: number, c3: number) => {
-    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return;
-    quads.push(c0);
-    quads.push(c1);
-    quads.push(c2);
-    quads.push(c3);
-  };
-
-  for (let k = 0; k < sz; k += 1) {
-    for (let j = 0; j < sy; j += 1) {
-      for (let i = 0; i < sx; i += 1) {
-        const index = k * sxy + j * sx + i;
-        if (crossing[0][index] >= 0 && j > 0 && k > 0 && j < ny && k < nz && i < nx) {
-          emit(cellAt(i, j - 1, k - 1), cellAt(i, j, k - 1), cellAt(i, j, k), cellAt(i, j - 1, k));
-        }
-        if (crossing[1][index] >= 0 && i > 0 && k > 0 && i < nx && k < nz && j < ny) {
-          emit(cellAt(i - 1, j, k - 1), cellAt(i, j, k - 1), cellAt(i, j, k), cellAt(i - 1, j, k));
-        }
-        if (crossing[2][index] >= 0 && i > 0 && j > 0 && i < nx && j < ny && k < nz) {
-          emit(cellAt(i - 1, j - 1, k), cellAt(i, j - 1, k), cellAt(i, j, k), cellAt(i - 1, j, k));
-        }
-      }
-    }
-  }
-
-  const bbox = Number.isFinite(bxMin)
-    ? { xMin: bxMin, xMax: bxMax, yMin: byMin, yMax: byMax, zMin: bzMin, zMax: bzMax }
-    : null;
-  return { vertices: vertices.trimmed(), quads: quads.trimmed(), bbox, cell: [dx, dy, dz] };
-}
-
 export function implicitBounds(expr: PreparedExpression3D, b: Bounds3D): Bounds3D | null {
   const xDomain = parseSurfaceDomainBounds(expr.domainXMin, expr.domainXMax, b.xMin, b.xMax);
   const yDomain = parseSurfaceDomainBounds(expr.domainYMin, expr.domainYMax, b.yMin, b.yMax);
@@ -412,55 +252,119 @@ export function implicitBounds(expr: PreparedExpression3D, b: Bounds3D): Bounds3
   return bounds.xMax > bounds.xMin && bounds.yMax > bounds.yMin ? bounds : null;
 }
 
-/**
- * Mesh F(x, y, z) = 0. A first pass finds where the surface is; when it occupies a small part of the
- * box (a unit sphere in a [-10, 10]^3 view), a second pass spends the same budget on just that region.
- */
-export function meshImplicit(
-  f: (x: number, y: number, z: number) => number,
-  bounds: Bounds3D,
-  resolution: number
-): ExpressionGeometry {
-  let result = surfaceNets(f, bounds, resolution);
-
-  if (result.bbox) {
-    const pad = result.cell.map((size) => size * 1.5);
-    const refined: Bounds3D = {
-      xMin: Math.max(bounds.xMin, result.bbox.xMin - pad[0]),
-      xMax: Math.min(bounds.xMax, result.bbox.xMax + pad[0]),
-      yMin: Math.max(bounds.yMin, result.bbox.yMin - pad[1]),
-      yMax: Math.min(bounds.yMax, result.bbox.yMax + pad[1]),
-      zMin: Math.max(bounds.zMin, result.bbox.zMin - pad[2]),
-      zMax: Math.min(bounds.zMax, result.bbox.zMax + pad[2])
-    };
-    const maxSpan = (box: Bounds3D) => Math.max(box.xMax - box.xMin, box.yMax - box.yMin, box.zMax - box.zMin);
-    if (maxSpan(refined) < maxSpan(bounds) * 0.7) {
-      const second = surfaceNets(f, refined, resolution);
-      if (second.quads.length) result = second;
-    }
-  }
-
-  const quadCount = result.quads.length / 4;
-  return {
-    vertices: result.vertices,
-    vertexCount: result.vertices.length / 3,
-    quads: result.quads,
-    quadCount,
-    normals: computeNormals(result.vertices, result.quads, quadCount),
-    lines: new Uint32Array(0),
-    lineCount: 0
-  };
-}
-
 function buildImplicit(expr: PreparedExpression3D, b: Bounds3D, detail: number): ExpressionGeometry {
   const f = expr.implicitEvaluator;
   const bounds = implicitBounds(expr, b);
   if (!f || !bounds) return EMPTY;
-  return meshImplicit(f, bounds, Math.max(10, Math.round(implicitResolution(expr.samples) * detail)));
+  const mesh = meshImplicit(f, bounds, Math.max(10, Math.round(implicitResolution(expr.samples) * detail)));
+  return { ...mesh, lines: new Uint32Array(0), lineCount: 0 };
 }
 
 const cache = new Map<string, ExpressionGeometry>();
 const CACHE_LIMIT = 32;
+
+function remember(key: string, geometry: ExpressionGeometry) {
+  cache.set(key, geometry);
+  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+}
+
+function cacheKey(expr: PreparedExpression3D, b: Bounds3D, detail: number): string {
+  return [
+    expr.kind, expr.normalizedInput, expr.samples,
+    expr.domainXMin, expr.domainXMax, expr.domainYMin, expr.domainYMax,
+    expr.paramMin, expr.paramMax, expr.param2Min, expr.param2Max,
+    b.xMin, b.xMax, b.yMin, b.yMax, b.zMin, b.zMax, expr.kind === 'implicit' ? detail : 1
+  ].join('|');
+}
+
+const toBounds = (viewport: Viewport3D | Bounds3D): Bounds3D => ({
+  xMin: viewport.xMin, xMax: viewport.xMax,
+  yMin: viewport.yMin, yMax: viewport.yMax,
+  zMin: viewport.zMin, zMax: viewport.zMax
+});
+
+interface MeshJob {
+  key: string;
+  source: string;
+  bounds: Bounds3D;
+  resolution: number;
+  onReady: () => void;
+}
+
+let worker: Worker | null | undefined;
+let nextJobId = 1;
+/** Per expression row: the job the worker is running, and the newest one waiting behind it. */
+const running = new Map<string, { id: number; key: string }>();
+const waiting = new Map<string, MeshJob>();
+const callbacks = new Map<number, { slot: string; job: MeshJob }>();
+
+function meshWorker(): Worker | null {
+  if (worker !== undefined) return worker;
+  try {
+    worker = typeof Worker === 'undefined' ? null
+      : new Worker(new URL('./implicitMesh.worker.ts', import.meta.url), { type: 'module' });
+  } catch {
+    worker = null;
+  }
+  worker?.addEventListener('message', (event: MessageEvent<{ id: number; mesh?: Omit<ExpressionGeometry, 'lines' | 'lineCount'> }>) => {
+    const entry = callbacks.get(event.data.id);
+    if (!entry) return;
+    callbacks.delete(event.data.id);
+    const { slot, job } = entry;
+    if (running.get(slot)?.id === event.data.id) running.delete(slot);
+    if (event.data.mesh) remember(job.key, { ...event.data.mesh, lines: new Uint32Array(0), lineCount: 0 });
+    const next = waiting.get(slot);
+    if (next) {
+      waiting.delete(slot);
+      dispatch(slot, next);
+    }
+    job.onReady();
+  });
+  return worker;
+}
+
+function dispatch(slot: string, job: MeshJob) {
+  const id = nextJobId++;
+  running.set(slot, { id, key: job.key });
+  callbacks.set(id, { slot, job });
+  meshWorker()!.postMessage({ id, source: job.source, bounds: job.bounds, resolution: job.resolution });
+}
+
+/**
+ * Like geometryFor, but implicit surfaces are meshed in a Web Worker so typing, dragging the mesh
+ * slider or changing bounds never blocks the page. Returns null while a mesh is being built and calls
+ * `onReady` when it arrives; callers keep showing the previous mesh meanwhile. Superseded requests for
+ * the same row are dropped, so only the newest one is built next.
+ */
+export function requestGeometry(
+  expr: PreparedExpression3D,
+  viewport: Viewport3D | Bounds3D,
+  detail: number,
+  onReady: () => void
+): ExpressionGeometry | null {
+  if (expr.kind !== 'implicit' || !expr.visible || expr.error || !expr.implicitSource || !meshWorker()) {
+    return geometryFor(expr, viewport, detail);
+  }
+  const b = toBounds(viewport);
+  const key = cacheKey(expr, b, detail);
+  const cached = cache.get(key);
+  if (cached) return cached;
+
+  const bounds = implicitBounds(expr, b);
+  if (!bounds) return EMPTY;
+  const job: MeshJob = {
+    key,
+    source: expr.implicitSource,
+    bounds,
+    resolution: Math.max(10, Math.round(implicitResolution(expr.samples) * detail)),
+    onReady
+  };
+  const current = running.get(expr.id);
+  if (!current) dispatch(expr.id, job);
+  else if (current.key !== key) waiting.set(expr.id, job);
+  else waiting.delete(expr.id);
+  return null;
+}
 
 /**
  * Build (or reuse) an expression's geometry; styling changes never invalidate it. `detail` below 1
@@ -468,17 +372,8 @@ const CACHE_LIMIT = 32;
  */
 export function geometryFor(expr: PreparedExpression3D, viewport: Viewport3D | Bounds3D, detail = 1): ExpressionGeometry {
   if (!expr.visible || expr.error) return EMPTY;
-  const b: Bounds3D = {
-    xMin: viewport.xMin, xMax: viewport.xMax,
-    yMin: viewport.yMin, yMax: viewport.yMax,
-    zMin: viewport.zMin, zMax: viewport.zMax
-  };
-  const key = [
-    expr.kind, expr.normalizedInput, expr.samples,
-    expr.domainXMin, expr.domainXMax, expr.domainYMin, expr.domainYMax,
-    expr.paramMin, expr.paramMax, expr.param2Min, expr.param2Max,
-    b.xMin, b.xMax, b.yMin, b.yMax, b.zMin, b.zMax, expr.kind === 'implicit' ? detail : 1
-  ].join('|');
+  const b = toBounds(viewport);
+  const key = cacheKey(expr, b, detail);
 
   const cached = cache.get(key);
   if (cached) {
@@ -495,7 +390,6 @@ export function geometryFor(expr: PreparedExpression3D, viewport: Viewport3D | B
     default: geometry = buildExplicit(expr, b);
   }
 
-  cache.set(key, geometry);
-  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+  remember(key, geometry);
   return geometry;
 }

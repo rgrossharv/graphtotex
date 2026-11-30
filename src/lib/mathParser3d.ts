@@ -1,6 +1,6 @@
 import { all, create, type MathNode } from 'mathjs';
 import { normalizeInput } from './mathParser';
-import { compileRaw, type RawFn } from './compileMath';
+import { compileRaw, compileSource, type RawFn } from './compileMath';
 
 const math = create(all, {});
 
@@ -52,6 +52,11 @@ export interface PreparedSurfaceMath {
   /** z = f(x, y) for surfaces, lhs - rhs for implicit surfaces. */
   node: MathNode | null;
   paramNodes: [MathNode, MathNode, MathNode] | null;
+  /**
+   * Body of a JavaScript function of (x, y, z) computing F for implicit surfaces, so a Web Worker can
+   * compile and mesh it off the main thread. Null when the equation needs mathjs to evaluate.
+   */
+  implicitSource?: string | null;
   /** Default interval for each parameter when its range fields are blank (angle = [0, 2π]). */
   paramDefaults?: ParamDefault[];
 }
@@ -316,8 +321,13 @@ function prepareImplicit(normalizedInput: string, left: string, right: string): 
   }
 
   const node = math.parse(`(${left}) - (${right})`);
+  const polar = POLAR_3D_SYMBOLS.test(`${left} ${right}`);
+  const expression = compileSource(node, polar ? symbols : ['x', 'y', 'z']);
+  const implicitSource = expression === null ? null : polar
+    ? `const rho = Math.hypot(x, y, z); const r = Math.hypot(x, y); const theta = Math.atan2(y, x); const phi = rho > 0 ? Math.acos(z / rho) : 0; return ${expression};`
+    : `return ${expression};`;
   let implicitEvaluator: RawFn;
-  if (POLAR_3D_SYMBOLS.test(`${left} ${right}`)) {
+  if (polar) {
     // Mixed coordinates: r and theta are cylindrical, rho and phi spherical (phi measured from +z).
     const raw = compileRaw(node, symbols);
     implicitEvaluator = (x: number, y: number, z: number) => {
@@ -331,6 +341,7 @@ function prepareImplicit(normalizedInput: string, left: string, right: string): 
     kind: 'implicit',
     latex: `${tex(lhs.node)} = ${tex(rhs.node)}`,
     implicitEvaluator,
+    implicitSource,
     node
   });
 }

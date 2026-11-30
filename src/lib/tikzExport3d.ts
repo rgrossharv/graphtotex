@@ -8,6 +8,7 @@ import {
   paramRange,
   parametricSurfaceResolution
 } from './geometry3d';
+import { linePositions, mapGridLines, type Box } from './maps';
 import { formatNumber } from './formatting';
 import { convertAstToTikz3D } from './tikzExpr3d';
 
@@ -138,11 +139,31 @@ function curveToTikz(expr: PreparedExpression3D, viewport: Viewport3D, index: nu
   return [comment, `\\addplot3[${style}]`, 'table[row sep=\\\\] {', '  x y z\\\\', ...rows, '};'];
 }
 
+/** The box's 5 x 5 x 5 lattice of grid lines carried along by the map, at the row's blend t. */
+function mapToTikz(expr: PreparedExpression3D, viewport: Viewport3D, index: number): string[] {
+  if (!expr.map) return [];
+  const t = expr.mapT ?? 1;
+  const box: Box = [[viewport.xMin, viewport.xMax], [viewport.yMin, viewport.yMax], [viewport.zMin, viewport.zMax]];
+  const lines = mapGridLines(expr.map.fns, box, box.map(([min, max]) => linePositions(min, max, 5)), t, 60);
+  const style = `color=${tikzColor(expr.color)}, line width=${(expr.lineWidth * 0.6).toFixed(2)}pt${expr.dashed ? ', dashed' : ''}, mark=none, z buffer=none`;
+  return [
+    `% Map ${index + 1}: ${label(expr)}, image of the box's grid at t = ${formatNumber(t)}${expr.mapVerdict ? ` (${expr.mapVerdict.kind})` : ''}.`,
+    ...lines.map((line) => {
+      const points: string[] = [];
+      for (let p = 0; p < line.points.length; p += 3) {
+        points.push(`(${formatNumber(line.points[p])},${formatNumber(line.points[p + 1])},${formatNumber(line.points[p + 2])})`);
+      }
+      return `\\addplot3[${style}, opacity=${[1, 0.7, 0.45][line.axis]}] coordinates {${points.join(' ')}};`;
+    })
+  ];
+}
+
 function surfaceToTikz(expr: PreparedExpression3D, viewport: Viewport3D, index: number): string[] {
   if (!expr.visible || expr.error) {
     return [];
   }
   if (expr.kind === 'implicit') return implicitToTikz(expr, viewport, index);
+  if (expr.kind === 'map') return mapToTikz(expr, viewport, index);
   if (expr.kind === 'parametric') return parametricSurfaceToTikz(expr, viewport, index);
   if (expr.kind === 'curve') return curveToTikz(expr, viewport, index);
   if (!expr.evaluator) {

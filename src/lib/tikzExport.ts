@@ -2,6 +2,7 @@ import type { ExportAxisScales, GraphSettings, PreparedExpression, Viewport } fr
 import type { OperatorNode } from 'mathjs';
 import { parseDomainBounds, parsePolarRange, sampleExpression, samplePolar } from './mathParser';
 import { convertAstToTikz } from './tikzExpr';
+import { mapGridLines, type Box } from './maps';
 import { buildTicks, getNiceTickStep } from './viewport';
 import { formatNumber } from './formatting';
 import { exportExplicitLine, exportImplicitExpression } from './implicitExport';
@@ -143,6 +144,27 @@ function buildFrameAndWatermark(viewport: Viewport): string[] {
 function expressionToTikz(expr: PreparedExpression, viewport: Viewport): string[] {
   if (!expr.visible || expr.error) {
     return [];
+  }
+
+  if (expr.mode === 'map') {
+    if (!expr.map) return [];
+    // The grid at the row's blend (t = 1 is the full image under F, the default).
+    const t = expr.mapT ?? 1;
+    const box: Box = [[viewport.xMin, viewport.xMax], [viewport.yMin, viewport.yMax]];
+    const positions = [
+      [viewport.xMin, ...buildTicks(viewport.xMin, viewport.xMax, 12), viewport.xMax],
+      [viewport.yMin, ...buildTicks(viewport.yMin, viewport.yMax, 12), viewport.yMax]
+    ];
+    const lines = mapGridLines(expr.map.fns, box, positions, t, 160);
+    const style = lineStyle(expr);
+    return [
+      `% Map ${expr.rawInput.replace(/[\r\n]/g, ' ')}: image of the visible grid at t = ${formatNumber(t)}${expr.mapVerdict ? ` (${expr.mapVerdict.kind})` : ''}.`,
+      ...lines.map((line) => {
+        const points: string[] = [];
+        for (let p = 0; p < line.points.length; p += 2) points.push(`(${formatNumber(line.points[p])},${formatNumber(line.points[p + 1])})`);
+        return `\\draw[${style}${line.axis === 1 ? ', opacity=0.55' : ''}] plot coordinates {${downsample(points, 400).join(' ')}};`;
+      })
+    ];
   }
 
   if (expr.mode === 'polar') {

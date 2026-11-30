@@ -1,6 +1,7 @@
 import { all, create, type MathNode } from 'mathjs';
 import type { Point, Viewport } from '../types';
-import { compileRaw } from './compileMath';
+import { compileRaw, compileSource, type RawFn } from './compileMath';
+import { mayBeNonSmooth } from './maps';
 
 const math = create(all, {});
 
@@ -34,7 +35,7 @@ const ALLOWED_FUNCTIONS = new Set([
 ]);
 
 export interface PreparedMath {
-  mode: 'explicit' | 'implicit' | 'polar';
+  mode: 'explicit' | 'implicit' | 'polar' | 'map';
   normalizedInput: string;
   latex: string | null;
   error: string | null;
@@ -42,7 +43,79 @@ export interface PreparedMath {
   implicitEvaluator: ((x: number, y: number) => number | null) | null;
   /** r = f(θ) for polar rows. */
   polarEvaluator?: ((theta: number) => number | null) | null;
+  /** Components of a map row (x, y) -> (f, g). */
+  map?: PreparedMap | null;
   node: MathNode | null;
+}
+
+/** A map R^n -> R^n written as `(x, y) -> (f, g)` or `F(x, y, z) = (f, g, h)`. */
+export interface PreparedMap {
+  /** Fast component functions of the variables, NaN where undefined. */
+  fns: RawFn[];
+  /** JavaScript expressions for the components, so the validity check can run in a worker; null if any needs mathjs. */
+  sources: string[] | null;
+  /** Uses abs, mod, comparisons or conditionals, so it may have corners. */
+  nonSmooth: boolean;
+  latex: string;
+}
+
+function splitTuple(text: string): string[] | null {
+  const trimmed = text.trim();
+  const open = trimmed[0];
+  const close = open === '(' ? ')' : open === '[' ? ']' : null;
+  if (!close || !trimmed.endsWith(close)) return null;
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 1;
+  for (let index = 1; index < trimmed.length - 1; index += 1) {
+    const char = trimmed[index];
+    if (char === '(' || char === '[') depth += 1;
+    else if (char === ')' || char === ']') {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (char === ',' && depth === 0) {
+      parts.push(trimmed.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(trimmed.slice(start, -1));
+  return parts.map((part) => part.trim());
+}
+
+/**
+ * Recognise a map in `vars` (['x', 'y'] or ['x', 'y', 'z']): `(x, y) -> (f, g)` or `F(x, y) = (f, g)`.
+ * Returns null when the input is not written as a map, or { error } when it is but cannot be used.
+ */
+export function parseMapInput(input: string, vars: string[]): { map: PreparedMap | null; error: string | null } | null {
+  const list = vars.join('\\s*,\\s*');
+  const head = new RegExp(`^(?:[A-Za-z]\\w*\\s*\\(\\s*${list}\\s*\\)\\s*=|\\(\\s*${list}\\s*\\)\\s*->)\\s*(.+)$`);
+  const match = input.match(head);
+  if (!match) return null;
+  const parts = splitTuple(match[1]);
+  if (!parts || parts.length !== vars.length || parts.some((part) => !part)) {
+    return { map: null, error: `A map needs ${vars.length} components, e.g. (${vars.join(', ')}) -> (${vars.map((v, i) => (i === 0 ? `${v} + sin(${vars[1]})` : v)).join(', ')}).` };
+  }
+  const nodes: MathNode[] = [];
+  for (const part of parts) {
+    try {
+      const node = math.parse(part);
+      const error = validateNode(node, new Set([...vars, 'pi', 'e']));
+      if (error) return { map: null, error };
+      nodes.push(node);
+    } catch (error) {
+      return { map: null, error: error instanceof Error ? error.message : 'Failed to parse the map.' };
+    }
+  }
+  const sources = nodes.map((node) => compileSource(node, vars));
+  return {
+    error: null,
+    map: {
+      fns: nodes.map((node) => compileRaw(node, vars)),
+      sources: sources.every((source) => source !== null) ? sources as string[] : null,
+      nonSmooth: mayBeNonSmooth(nodes),
+      latex: `\\left(${vars.join(', ')}\\right) \\mapsto \\left(${nodes.map((node) => node.toTex({ parenthesis: 'auto' })).join(',\\ ')}\\right)`
+    }
+  };
 }
 
 export function normalizeInput(raw: string): string {
@@ -53,7 +126,8 @@ export function normalizeInput(raw: string): string {
     .replace(/θ|ϑ/g, 'theta')
     .replace(/[φϕ]/g, 'phi')
     .replace(/ρ/g, 'rho')
-    .replace(/π/g, 'pi');
+    .replace(/π/g, 'pi')
+    .replace(/↦|\|->|⟼|→/g, '->');
 }
 
 const POLAR_SYMBOLS = /\b(r|theta)\b/;
@@ -250,6 +324,20 @@ export function prepareMath(rawInput: string): PreparedMath {
       error: null,
       evaluator: null,
       implicitEvaluator: null,
+      node: null
+    };
+  }
+
+  const mapped = parseMapInput(normalizedInput, ['x', 'y']);
+  if (mapped) {
+    return {
+      mode: 'map',
+      normalizedInput,
+      latex: mapped.map?.latex ?? normalizedInput,
+      error: mapped.error,
+      evaluator: null,
+      implicitEvaluator: null,
+      map: mapped.map,
       node: null
     };
   }

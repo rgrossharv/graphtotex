@@ -7,6 +7,8 @@ import {
 } from 'react';
 import type { GraphSettings, Point, PreparedExpression, Viewport } from '../types';
 import { parseDomainBounds, parsePolarRange, sampleExpression, sampleImplicitContours, samplePolar } from '../lib/mathParser';
+import { mapBlend, mapGridLines, type Box } from '../lib/maps';
+import GifExportButton from './GifExportButton';
 import { buildTicks, DEFAULT_VIEWPORT, panByPixels, screenToWorld, worldToScreen, zoomAt, zoomAtByAxis } from '../lib/viewport';
 
 interface GraphCanvasProps {
@@ -15,6 +17,46 @@ interface GraphCanvasProps {
   viewport: Viewport;
   settings: GraphSettings;
   onViewportChange: (next: Viewport) => void;
+}
+
+/**
+ * The visible region's grid lines carried along by F_t = (1 - t) id + t F. Lines start on the background
+ * grid (t = 0) and end as the image of that grid under F (t = 1). Lines that ran along x are drawn solid,
+ * lines that ran along y lighter.
+ */
+function drawMap(
+  ctx: CanvasRenderingContext2D,
+  expr: PreparedExpression,
+  viewport: Viewport,
+  width: number,
+  height: number,
+  dpr: number,
+  t: number
+) {
+  const map = expr.map!;
+  const box: Box = [[viewport.xMin, viewport.xMax], [viewport.yMin, viewport.yMax]];
+  const xs = [viewport.xMin, ...buildTicks(viewport.xMin, viewport.xMax, Math.max(2, width / dpr / 70)), viewport.xMax];
+  const ys = [viewport.yMin, ...buildTicks(viewport.yMin, viewport.yMax, Math.max(2, height / dpr / 70)), viewport.yMax];
+  const lines = mapGridLines(map.fns, box, [xs, ys], t, 160);
+  ctx.save();
+  ctx.lineWidth = expr.lineWidth * dpr;
+  ctx.setLineDash(expr.dashed ? [10, 8] : []);
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = expr.color;
+  for (const family of [1, 0]) {
+    ctx.globalAlpha = family === 0 ? 0.95 : 0.5;
+    ctx.beginPath();
+    for (const line of lines) {
+      if (line.axis !== family) continue;
+      for (let p = 0; p < line.points.length; p += 2) {
+        const { px, py } = worldToScreen(line.points[p], line.points[p + 1], width, height, viewport);
+        if (p === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 const contourCache = new Map<string, Point[][]>();
@@ -31,18 +73,28 @@ function implicitContours(expr: PreparedExpression, bounds: Viewport, resolution
   return contours;
 }
 
+interface DrawOptions {
+  /** Animation clock in milliseconds, for map rows. */
+  now?: number;
+  /** Element whose CSS colours to use (an off-screen canvas has none of its own). */
+  styleFrom?: Element;
+  /** Animate every map row, even paused ones (for GIF export). */
+  animateMaps?: boolean;
+}
+
 function drawGraph(
   canvas: HTMLCanvasElement,
   expressions: PreparedExpression[],
   viewport: Viewport,
-  settings: GraphSettings
+  settings: GraphSettings,
+  { now = performance.now(), styleFrom = canvas, animateMaps = false }: DrawOptions = {}
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     return;
   }
 
-  const palette = getComputedStyle(canvas);
+  const palette = getComputedStyle(styleFrom);
   const color = (name: string) => palette.getPropertyValue(name).trim();
   const width = canvas.width;
   const height = canvas.height;
@@ -141,6 +193,11 @@ function drawGraph(
   }
 
   expressions.forEach((expr) => {
+    if (expr.mode === 'map') {
+      if (expr.visible && !expr.error && expr.map) drawMap(ctx, expr, viewport, width, height, dpr, mapBlend(expr, now, animateMaps));
+      return;
+    }
+
     if (!expr.visible || expr.error) {
       return;
     }
@@ -319,6 +376,28 @@ export default function GraphCanvas({ theme, expressions, viewport, settings, on
     frameRequestRef.current = null;
   }, []);
 
+  // Map rows animate: redraw every frame while any of them is playing.
+  const mapRows = expressions.filter((expression) => expression.mode === 'map' && expression.visible && !expression.error && expression.map);
+  const animating = mapRows.some((expression) => expression.mapPlaying !== false);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!animating || !canvas) return undefined;
+    let frame = 0;
+    const tick = () => {
+      const latest = latestRef.current;
+      drawGraph(canvas, latest.expressions, latest.viewport, latest.settings);
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [animating]);
+
+  const drawGifFrame = (target: HTMLCanvasElement, time: number) => {
+    const latest = latestRef.current;
+    drawGraph(target, latest.expressions, latest.viewport, latest.settings,
+      { now: time, styleFrom: canvasRef.current ?? target, animateMaps: true });
+  };
+
   useEffect(() => {
     const onMouseMove = (event: MouseEvent) => {
       if (!draggingRef.current) {
@@ -391,6 +470,9 @@ export default function GraphCanvas({ theme, expressions, viewport, settings, on
           <p id="graph-expressions">Visible expressions: {expressions.filter((expression) => expression.visible && !expression.error)
             .map((expression) => expression.rawInput).join('; ') || 'none'}.</p>
         </canvas>
+        {mapRows.length > 0 && (
+          <GifExportButton draw={drawGifFrame} width={size.width} height={size.height} filename="graph-animation.gif" />
+        )}
       </div>
     </div>
   );

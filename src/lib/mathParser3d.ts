@@ -1,5 +1,5 @@
 import { all, create, type MathNode } from 'mathjs';
-import { normalizeInput } from './mathParser';
+import { normalizeInput, parseMapInput, type PreparedMap } from './mathParser';
 import { compileRaw, compileSource, type RawFn } from './compileMath';
 
 const math = create(all, {});
@@ -33,7 +33,7 @@ const ALLOWED_FUNCTIONS = new Set([
 ]);
 
 /** What a 3D expression row draws. */
-export type Expression3DKind = 'surface' | 'implicit' | 'curve' | 'parametric';
+export type Expression3DKind = 'surface' | 'implicit' | 'curve' | 'parametric' | 'map';
 
 export type { RawFn };
 
@@ -52,6 +52,8 @@ export interface PreparedSurfaceMath {
   /** z = f(x, y) for surfaces, lhs - rhs for implicit surfaces. */
   node: MathNode | null;
   paramNodes: [MathNode, MathNode, MathNode] | null;
+  /** Components of a map row (x, y, z) -> (f, g, h). */
+  map?: PreparedMap | null;
   /**
    * Body of a JavaScript function of (x, y, z) computing F for implicit surfaces, so a Web Worker can
    * compile and mesh it off the main thread. Null when the equation needs mathjs to evaluate.
@@ -358,6 +360,16 @@ export function prepareMath3D(rawInput: string): PreparedSurfaceMath {
 
   if (!normalizedInput) {
     return emptyResult(normalizedInput);
+  }
+
+  const mapped = parseMapInput(normalizedInput, ['x', 'y', 'z']);
+  if (mapped) {
+    return emptyResult(normalizedInput, {
+      kind: 'map',
+      latex: mapped.map?.latex ?? normalizedInput,
+      error: mapped.error,
+      map: mapped.map
+    });
   }
 
   const components = parametricComponents(normalizedInput);

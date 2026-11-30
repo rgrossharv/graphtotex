@@ -86,6 +86,13 @@ export default function ControlsBar({
             <option value="lemniscate">Lemniscate</option>
             <option value="waves">sin(4x) = cos(4y)</option>
           </optgroup>
+          <optgroup label="Maps">
+            <option value="map-twist">Twist (diffeomorphism)</option>
+            <option value="map-shear">Shear (diffeomorphism)</option>
+            <option value="map-cube">x ↦ x³ (homeomorphism)</option>
+            <option value="map-kink">Kink (homeomorphism)</option>
+            <option value="map-square">z ↦ z² (neither)</option>
+          </optgroup>
           <optgroup label="Polar">
             <option value="cardioid">Cardioid</option>
             <option value="rose">Rose</option>

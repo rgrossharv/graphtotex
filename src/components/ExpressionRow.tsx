@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { Expression, PreparedExpression } from '../types';
 import { renderMathPreview } from '../lib/formatting';
 import GraphIcon from './GraphIcon';
+import MapControls from './MapControls';
 
 interface ExpressionRowProps {
   expression: PreparedExpression;
@@ -48,7 +49,7 @@ export default function ExpressionRow({
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
-          placeholder="f(x), x^2+y^2=1, or r = 1 + cos(theta)"
+          placeholder="f(x), x^2+y^2=1, r = 1 + cos(theta), (x, y) -> (x + sin(y), y)"
           value={expression.rawInput}
           onChange={(event) => onChange(expression.id, { rawInput: event.target.value })}
         />
@@ -67,6 +68,11 @@ export default function ExpressionRow({
       <div className="expr-preview" dangerouslySetInnerHTML={{ __html: previewHtml }} />
 
       {expression.error && <div className="expr-error">{expression.error}</div>}
+
+      {expression.mode === 'map' && expression.map && !expression.error && (
+        <MapControls id={expression.id} label={`expression ${index + 1}`} playing={expression.mapPlaying !== false}
+          t={expression.mapT ?? 1} verdict={expression.mapVerdict} onChange={(patch) => onChange(expression.id, patch)} />
+      )}
 
       {showSettings && (
         <div className="expr-settings" id={`${expression.id}-settings`}>

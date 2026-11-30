@@ -8,6 +8,8 @@ import {
 } from 'react';
 import type { GraphSettings3D, PreparedExpression3D, Viewport3D } from '../types';
 import { requestGeometry, type ExpressionGeometry } from '../lib/geometry3d';
+import { linePositions, mapBlend, mapGridLines, type Box } from '../lib/maps';
+import GifExportButton from './GifExportButton';
 import { buildTicks } from '../lib/viewport';
 import { rotateViewport3D, scaleBounds3D, zoomCamera3D } from '../lib/viewport3d';
 
@@ -312,18 +314,28 @@ function paint(ctx: CanvasRenderingContext2D, list: DrawList, screen: Float64Arr
   ctx.setLineDash([]);
 }
 
+interface DrawOptions {
+  /** Animation clock in milliseconds, for map rows. */
+  now?: number;
+  /** Element whose CSS colours to use (an off-screen canvas has none of its own). */
+  styleFrom?: Element;
+  /** Animate every map row, even paused ones (for GIF export). */
+  animateMaps?: boolean;
+}
+
 function drawGraph3D(
   canvas: HTMLCanvasElement,
   layers: Layer[],
   viewport: Viewport3D,
-  settings: GraphSettings3D
+  settings: GraphSettings3D,
+  { now = performance.now(), styleFrom = canvas, animateMaps = false }: DrawOptions = {}
 ) {
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     return;
   }
 
-  const palette = getComputedStyle(canvas);
+  const palette = getComputedStyle(styleFrom);
   const color = (name: string) => palette.getPropertyValue(name).trim();
   const width = canvas.width;
   const height = canvas.height;
@@ -396,6 +408,29 @@ function drawGraph3D(
   }
 
   layers.forEach(({ expr, geometry }) => {
+    if (expr.kind === 'map') {
+      if (!expr.visible || expr.error || !expr.map) return;
+      // A 5 x 5 x 5 lattice of the box's grid lines, carried along by F_t = (1 - t) id + t F. Lines that
+      // ran along x, y and z get different strengths so the three families stay distinguishable.
+      const box: Box = [[viewport.xMin, viewport.xMax], [viewport.yMin, viewport.yMax], [viewport.zMin, viewport.zMax]];
+      const positions = box.map(([min, max]) => linePositions(min, max, 5));
+      const t = mapBlend(expr, now, animateMaps);
+      const families = [1, 0.7, 0.45].map((alpha) => lineStyle({
+        color: rgbaFromHex(expr.color, alpha), width: expr.lineWidth * dpr, dashed: expr.dashed
+      }));
+      for (const line of mapGridLines(expr.map.fns, box, positions, t, 60)) {
+        let previous = -1;
+        for (let p = 0; p < line.points.length; p += 3) {
+          const next = projectVertex(line.points[p], line.points[p + 1], line.points[p + 2]);
+          if (previous >= 0) {
+            const d0 = screen.data[previous * 3 + 2], d1 = screen.data[next * 3 + 2];
+            if (d0 === d0 && d1 === d1) sorted.add2(previous, next, (d0 + d1) * 0.5, families[line.axis]);
+          }
+          previous = next;
+        }
+      }
+      return;
+    }
     const { vertices, vertexCount, quads, quadCount, normals, lines, lineCount } = geometry;
     if (!quadCount && !lineCount) return;
 
@@ -583,6 +618,28 @@ export default function GraphCanvas3D({ theme, expressions, viewport, settings, 
     });
   }, [layers, settings, size, viewport, theme]);
 
+  // Map rows animate: redraw every frame while any of them is playing.
+  const mapRows = expressions.filter((expression) => expression.kind === 'map' && expression.visible && !expression.error && expression.map);
+  const animating = mapRows.some((expression) => expression.mapPlaying !== false);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!animating || !canvas) return undefined;
+    let frame = 0;
+    const tick = () => {
+      const latest = latestRef.current;
+      drawGraph3D(canvas, latest.layers, latest.viewport, latest.settings);
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [animating]);
+
+  const drawGifFrame = (target: HTMLCanvasElement, time: number) => {
+    const latest = latestRef.current;
+    drawGraph3D(target, latest.layers, latest.viewport, latest.settings,
+      { now: time, styleFrom: canvasRef.current ?? target, animateMaps: true });
+  };
+
   useEffect(() => () => {
     if (frameRequestRef.current !== null) cancelAnimationFrame(frameRequestRef.current);
     frameRequestRef.current = null;
@@ -667,6 +724,9 @@ export default function GraphCanvas3D({ theme, expressions, viewport, settings, 
           <p id="surface-expressions">Visible surfaces: {expressions.filter((expression) => expression.visible && !expression.error)
             .map((expression) => expression.rawInput).join('; ') || 'none'}.</p>
         </canvas>
+        {mapRows.length > 0 && (
+          <GifExportButton draw={drawGifFrame} width={size.width} height={size.height} filename="graph-3d-animation.gif" />
+        )}
       </div>
     </div>
   );

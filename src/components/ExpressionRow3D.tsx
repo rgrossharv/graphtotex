@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { Expression3D, PreparedExpression3D } from '../types';
 import { renderMathPreview } from '../lib/formatting';
 import GraphIcon from './GraphIcon';
+import MapControls from './MapControls';
 
 type ParamField = 'paramMin' | 'paramMax' | 'param2Min' | 'param2Max';
 
@@ -11,7 +12,8 @@ const KIND_NOUN: Record<PreparedExpression3D['kind'], string> = {
   surface: 'surface',
   implicit: 'implicit surface',
   curve: 'curve',
-  parametric: 'parametric surface'
+  parametric: 'parametric surface',
+  map: 'map'
 };
 
 interface ExpressionRow3DProps {
@@ -88,6 +90,11 @@ export default function ExpressionRow3D({
       <div className="expr-preview" dangerouslySetInnerHTML={{ __html: previewHtml }} />
 
       {expression.error && <div className="expr-error">{expression.error}</div>}
+
+      {expression.kind === 'map' && expression.map && !expression.error && (
+        <MapControls id={expression.id} label={`map ${index + 1}`} playing={expression.mapPlaying !== false}
+          t={expression.mapT ?? 1} verdict={expression.mapVerdict} onChange={(patch) => onChange(expression.id, patch)} />
+      )}
 
       {showSettings && (
         <div className="expr-settings" id={`${expression.id}-settings`}>

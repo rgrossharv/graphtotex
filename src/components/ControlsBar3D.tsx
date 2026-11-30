@@ -102,6 +102,11 @@ export default function ControlsBar3D({
             <option value="helix">Helix (t)</option>
             <option value="trefoil">Trefoil knot (t)</option>
           </optgroup>
+          <optgroup label="Maps">
+            <option value="map3d-twist">Twist about z (diffeomorphism)</option>
+            <option value="map3d-swirl">Swirl (check it)</option>
+            <option value="map3d-cube">x ↦ x³ (homeomorphism)</option>
+          </optgroup>
           <optgroup label="Polar">
             <option value="cardioid-cylinder">Cardioid cylinder r = f(θ)</option>
             <option value="polar-ripple">z = f(r, θ)</option>

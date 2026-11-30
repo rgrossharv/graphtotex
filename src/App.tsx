@@ -12,6 +12,7 @@ import MiscWorkspace from './components/MiscWorkspace';
 import CiteGraphModal from './components/CiteGraphModal';
 import { prepareMath } from './lib/mathParser';
 import { prepareMath3D } from './lib/mathParser3d';
+import { useMapVerdicts } from './lib/useMapVerdicts';
 import { generateTikzExport } from './lib/tikzExport';
 import { generateTikzExport3D } from './lib/tikzExport3d';
 import { DEFAULT_VIEWPORT_3D, clampViewport3D, zoomCamera3D } from './lib/viewport3d';
@@ -111,6 +112,16 @@ function exampleExpressions(key: string): Expression[] {
       return [createExpression('r = 1.8cos(4theta)')];
     case 'spiral':
       return [createExpression('r = theta/6', { domainMin: '0', domainMax: '6pi' })];
+    case 'map-twist':
+      return [createExpression('(x, y) -> (x cos(2exp(-(x^2+y^2))) - y sin(2exp(-(x^2+y^2))), x sin(2exp(-(x^2+y^2))) + y cos(2exp(-(x^2+y^2))))')];
+    case 'map-shear':
+      return [createExpression('(x, y) -> (x + 0.4sin(3y), y + 0.2x)')];
+    case 'map-cube':
+      return [createExpression('(x, y) -> (x^3/2, y)')];
+    case 'map-kink':
+      return [createExpression('(x, y) -> (x + abs(y)/2, y)')];
+    case 'map-square':
+      return [createExpression('(x, y) -> ((x^2 - y^2)/2, x y)')];
     case 'polar-lemniscate':
       return [createExpression('r^2 = 3cos(2theta)')];
     default:
@@ -142,6 +153,12 @@ function exampleExpressions3D(key: string): Expression3D[] {
       return [createExpression3D('((6 + 2cos(v))cos(u), (6 + 2cos(v))sin(u), 2sin(v))')];
     case 'helix':
       return [createExpression3D('(6cos(t), 6sin(t), t/2)', { paramMin: '-6pi', paramMax: '6pi', lineWidth: 2.5 })];
+    case 'map3d-twist':
+      return [createExpression3D('(x, y, z) -> (x cos(z/6) - y sin(z/6), x sin(z/6) + y cos(z/6), z)', { lineWidth: 1.4 })];
+    case 'map3d-swirl':
+      return [createExpression3D('(x, y, z) -> (x + 3sin(y/3), y + 3sin(z/3), z + 3sin(x/3))', { lineWidth: 1.4 })];
+    case 'map3d-cube':
+      return [createExpression3D('(x, y, z) -> (x^3/100, y, z)', { lineWidth: 1.4 })];
     case 'cardioid-cylinder':
       return [createExpression3D('r = 4 + 4cos(theta)', { param2Min: '-4', param2Max: '4' })];
     case 'polar-ripple':
@@ -244,6 +261,15 @@ export default function App({ initialPage }: { initialPage?: Page }) {
       }),
     [expressions3D]
   );
+
+  // Map rows are checked for being diffeomorphisms / homeomorphisms of the visible region.
+  const mapVerdicts = useMapVerdicts(preparedExpressions, [[viewport.xMin, viewport.xMax], [viewport.yMin, viewport.yMax]]);
+  const mapVerdicts3D = useMapVerdicts(preparedExpressions3D,
+    [[viewport3D.xMin, viewport3D.xMax], [viewport3D.yMin, viewport3D.yMax], [viewport3D.zMin, viewport3D.zMax]]);
+  const listedExpressions = preparedExpressions.map((expr) =>
+    expr.mode === 'map' ? { ...expr, mapVerdict: mapVerdicts.get(expr.id) ?? null } : expr);
+  const listedExpressions3D = preparedExpressions3D.map((expr) =>
+    expr.kind === 'map' ? { ...expr, mapVerdict: mapVerdicts3D.get(expr.id) ?? null } : expr);
 
   // Exports are generated only while the export dialog shows them, not on every keystroke.
   const tikzCode = useMemo(
@@ -402,7 +428,7 @@ export default function App({ initialPage }: { initialPage?: Page }) {
           }
           expressions={
             <ExpressionList
-              expressions={preparedExpressions}
+              expressions={listedExpressions}
               onChange={updateExpression}
               onRemove={removeExpression}
               onMoveUp={(id) => moveExpression(id, -1)}
@@ -432,7 +458,7 @@ export default function App({ initialPage }: { initialPage?: Page }) {
           }
           expressions={
             <ExpressionList3D
-              expressions={preparedExpressions3D}
+              expressions={listedExpressions3D}
               onChange={updateExpression3D}
               onRemove={removeExpression3D}
               onMoveUp={(id) => moveExpression3D(id, -1)}

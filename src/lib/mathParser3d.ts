@@ -1,5 +1,6 @@
 import { all, create, type MathNode } from 'mathjs';
 import { normalizeInput } from './mathParser';
+import { compileRaw, type RawFn } from './compileMath';
 
 const math = create(all, {});
 
@@ -34,8 +35,7 @@ const ALLOWED_FUNCTIONS = new Set([
 /** What a 3D expression row draws. */
 export type Expression3DKind = 'surface' | 'implicit' | 'curve' | 'parametric';
 
-/** A compiled function that returns NaN (never null) where it is undefined: the fast path for meshing. */
-export type RawFn = (...args: number[]) => number;
+export type { RawFn };
 
 export interface PreparedSurfaceMath {
   kind: Expression3DKind;
@@ -52,7 +52,14 @@ export interface PreparedSurfaceMath {
   /** z = f(x, y) for surfaces, lhs - rhs for implicit surfaces. */
   node: MathNode | null;
   paramNodes: [MathNode, MathNode, MathNode] | null;
+  /** Default interval for each parameter when its range fields are blank (angle = [0, 2π]). */
+  paramDefaults?: ParamDefault[];
 }
+
+/** angle: [0, 2π]; halfAngle: [0, π]; z: the view's z bounds; radius: 0 to the largest disk inside the x/y bounds. */
+export type ParamDefault = 'angle' | 'halfAngle' | 'z' | 'radius';
+
+const POLAR_3D_SYMBOLS = /\b(r|theta|rho|phi)\b/;
 
 function emptyResult(normalizedInput: string, patch: Partial<PreparedSurfaceMath> = {}): PreparedSurfaceMath {
   return {
@@ -123,114 +130,6 @@ function freeSymbols(node: MathNode): Set<string> {
     if (!isFunctionName && !CONSTANT_SYMBOLS.has(name)) names.add(name);
   });
   return names;
-}
-
-function toFiniteNumber(value: unknown): number | null {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : null;
-  }
-
-  if (value && typeof value === 'object' && 're' in value && 'im' in value) {
-    const maybeComplex = value as { re: number; im: number };
-    if (Number.isFinite(maybeComplex.re) && Math.abs(maybeComplex.im) < 1e-10) {
-      return maybeComplex.re;
-    }
-  }
-
-  return null;
-}
-
-const JS_FUNCTIONS: Record<string, string> = {
-  sin: 'Math.sin',
-  cos: 'Math.cos',
-  tan: 'Math.tan',
-  asin: 'Math.asin',
-  acos: 'Math.acos',
-  atan: 'Math.atan',
-  sqrt: 'Math.sqrt',
-  abs: 'Math.abs',
-  exp: 'Math.exp',
-  log10: 'Math.log10'
-};
-
-/** Translate a validated mathjs tree into plain JavaScript. Returns null for anything unexpected. */
-function toJs(node: MathNode, vars: Set<string>): string | null {
-  switch (node.type) {
-    case 'ParenthesisNode':
-      return toJs((node as unknown as { content: MathNode }).content, vars);
-    case 'ConstantNode': {
-      const value = (node as unknown as { value: unknown }).value;
-      return typeof value === 'number' && Number.isFinite(value) ? `(${value})` : null;
-    }
-    case 'SymbolNode': {
-      const name = (node as unknown as { name: string }).name;
-      if (vars.has(name)) return name;
-      if (name === 'pi') return 'Math.PI';
-      if (name === 'e') return 'Math.E';
-      return null;
-    }
-    case 'OperatorNode': {
-      const op = node as unknown as { fn: string; args: MathNode[] };
-      const args = op.args.map((arg) => toJs(arg, vars));
-      if (args.some((arg) => arg === null)) return null;
-      const [a, b] = args as string[];
-      switch (op.fn) {
-        case 'unaryMinus': return `(-${a})`;
-        case 'unaryPlus': return `(+${a})`;
-        case 'add': return args.length === 2 ? `(${a}+${b})` : null;
-        case 'subtract': return args.length === 2 ? `(${a}-${b})` : null;
-        case 'multiply': return args.length === 2 ? `(${a}*${b})` : null;
-        case 'divide': return args.length === 2 ? `(${a}/${b})` : null;
-        case 'pow': return args.length === 2 ? `Math.pow(${a},${b})` : null;
-        default: return null;
-      }
-    }
-    case 'FunctionNode': {
-      const fn = node as unknown as { fn: { name?: string }; args: MathNode[] };
-      const name = fn.fn.name ?? '';
-      const args = fn.args.map((arg) => toJs(arg, vars));
-      if (args.some((arg) => arg === null)) return null;
-      if (name === 'log') {
-        if (args.length === 1) return `Math.log(${args[0]})`;
-        if (args.length === 2) return `(Math.log(${args[0]})/Math.log(${args[1]}))`;
-        return null;
-      }
-      const jsName = JS_FUNCTIONS[name];
-      return jsName && args.length === 1 ? `${jsName}(${args[0]})` : null;
-    }
-    default:
-      return null;
-  }
-}
-
-/**
- * Compile a validated node into a fast function of `vars`. Native JavaScript is roughly two orders of
- * magnitude faster than mathjs evaluation, which matters for implicit surfaces (~10^5–10^6 samples).
- * Results that are not finite real numbers come back as NaN.
- */
-export function compileRaw(node: MathNode, vars: string[]): RawFn {
-  const source = toJs(node, new Set(vars));
-  if (source) {
-    try {
-      // eslint-disable-next-line no-new-func
-      const fn = new Function(...vars, `"use strict"; return ${source};`) as RawFn;
-      fn(...vars.map(() => 0.5));
-      return fn;
-    } catch {
-      // Fall through to mathjs.
-    }
-  }
-
-  const compiled = node.compile();
-  return (...args: number[]) => {
-    const scope: Record<string, number> = {};
-    vars.forEach((name, index) => { scope[name] = args[index]; });
-    try {
-      return toFiniteNumber(compiled.evaluate(scope)) ?? Number.NaN;
-    } catch {
-      return Number.NaN;
-    }
-  };
 }
 
 function parseNode(input: string, allowed: string[]): { node: MathNode | null; error: string | null } {
@@ -359,16 +258,75 @@ function prepareExplicit(normalizedInput: string, body: string): PreparedSurface
   return emptyResult(normalizedInput, { latex: `z = ${tex(node)}`, evaluator, node });
 }
 
+/**
+ * Cylindrical and spherical forms that can be traced as parametric surfaces:
+ * r = f(theta, z), z = f(r, theta) and rho = f(theta, phi).
+ */
+function preparePolar3D(normalizedInput: string, left: string, right: string): PreparedSurfaceMath | null {
+  const forms: Array<{
+    lhs: string;
+    forbidden: RegExp;
+    requires?: RegExp;
+    vars: [string, string];
+    defaults: ParamDefault[];
+    components: (body: string) => [string, string, string];
+  }> = [
+    {
+      lhs: 'r', forbidden: /\b(x|y|r|rho|phi)\b/, vars: ['theta', 'z'], defaults: ['angle', 'z'],
+      components: (f) => [`(${f}) * cos(theta)`, `(${f}) * sin(theta)`, 'z']
+    },
+    {
+      lhs: 'rho', forbidden: /\b(x|y|z|r|rho)\b/, vars: ['theta', 'phi'], defaults: ['angle', 'halfAngle'],
+      components: (f) => [`(${f}) * sin(phi) * cos(theta)`, `(${f}) * sin(phi) * sin(theta)`, `(${f}) * cos(phi)`]
+    },
+    {
+      lhs: 'z', forbidden: /\b(x|y|z|rho|phi)\b/, requires: /\b(r|theta)\b/, vars: ['r', 'theta'], defaults: ['radius', 'angle'],
+      components: (f) => ['r * cos(theta)', 'r * sin(theta)', `(${f})`]
+    }
+  ];
+
+  for (const [lhs, body] of [[left, right], [right, left]]) {
+    const form = forms.find((candidate) => candidate.lhs === lhs);
+    if (!form || form.forbidden.test(body) || (form.requires && !form.requires.test(body))) continue;
+    const parsed = parseNode(body, form.vars);
+    if (!parsed.node || parsed.error) {
+      return emptyResult(normalizedInput, { kind: 'parametric', latex: normalizedInput, error: parsed.error ?? 'Failed to parse expression.' });
+    }
+    const nodes = form.components(body).map((part) => math.parse(part)) as [MathNode, MathNode, MathNode];
+    const lhsTex = lhs === 'r' ? 'r' : lhs === 'rho' ? '\\rho' : 'z';
+    return emptyResult(normalizedInput, {
+      kind: 'parametric',
+      latex: `${lhsTex} = ${tex(parsed.node)}`,
+      paramEvaluators: nodes.map((node) => compileRaw(node, form.vars)) as [RawFn, RawFn, RawFn],
+      paramVars: form.vars,
+      paramNodes: nodes,
+      paramDefaults: form.defaults
+    });
+  }
+  return null;
+}
+
 function prepareImplicit(normalizedInput: string, left: string, right: string): PreparedSurfaceMath {
-  const lhs = parseNode(left, ['x', 'y', 'z']);
-  const rhs = parseNode(right, ['x', 'y', 'z']);
+  const symbols = ['x', 'y', 'z', 'r', 'theta', 'rho', 'phi'];
+  const lhs = parseNode(left, symbols);
+  const rhs = parseNode(right, symbols);
   const error = lhs.error ?? rhs.error;
   if (error || !lhs.node || !rhs.node) {
     return emptyResult(normalizedInput, { kind: 'implicit', latex: normalizedInput, error: error ?? 'Failed to parse equation.' });
   }
 
   const node = math.parse(`(${left}) - (${right})`);
-  const implicitEvaluator = compileRaw(node, ['x', 'y', 'z']);
+  let implicitEvaluator: RawFn;
+  if (POLAR_3D_SYMBOLS.test(`${left} ${right}`)) {
+    // Mixed coordinates: r and theta are cylindrical, rho and phi spherical (phi measured from +z).
+    const raw = compileRaw(node, symbols);
+    implicitEvaluator = (x: number, y: number, z: number) => {
+      const rho = Math.hypot(x, y, z);
+      return raw(x, y, z, Math.hypot(x, y), Math.atan2(y, x), rho, rho > 0 ? Math.acos(z / rho) : 0);
+    };
+  } else {
+    implicitEvaluator = compileRaw(node, ['x', 'y', 'z']);
+  }
   return emptyResult(normalizedInput, {
     kind: 'implicit',
     latex: `${tex(lhs.node)} = ${tex(rhs.node)}`,
@@ -410,9 +368,19 @@ export function prepareMath3D(rawInput: string): PreparedSurfaceMath {
       return emptyResult(normalizedInput, { kind: 'implicit', latex: normalizedInput, error: 'Both sides of the equation must be non-empty.' });
     }
 
+    const polar = preparePolar3D(normalizedInput, left, right);
+    if (polar) return polar;
     if (left === 'z' && !/\bz\b/.test(right)) return prepareExplicit(normalizedInput, right);
     if (right === 'z' && !/\bz\b/.test(left)) return prepareExplicit(normalizedInput, left);
     return prepareImplicit(normalizedInput, left, right);
+  }
+
+  if (POLAR_3D_SYMBOLS.test(normalizedInput)) {
+    return emptyResult(normalizedInput, {
+      kind: 'parametric',
+      latex: normalizedInput,
+      error: 'Polar forms need an equation: r = f(theta, z), z = f(r, theta) or rho = f(theta, phi).'
+    });
   }
 
   if (/\bz\b/.test(normalizedInput)) {
@@ -437,10 +405,14 @@ export function parseConstant(text: string, fallback: number): number {
 
 export const DEFAULT_PARAM_RANGE = { min: 0, max: 2 * Math.PI };
 
-/** Parameter interval for a parametric row; blank fields fall back to [0, 2π]. */
-export function parseParamRange(minText: string, maxText: string): { min: number; max: number } {
-  const min = parseConstant(minText, DEFAULT_PARAM_RANGE.min);
-  const max = parseConstant(maxText, DEFAULT_PARAM_RANGE.max);
+/** Parameter interval for a parametric row; blank fields fall back to [0, 2π] unless told otherwise. */
+export function parseParamRange(
+  minText: string,
+  maxText: string,
+  fallback: { min: number; max: number } = DEFAULT_PARAM_RANGE
+): { min: number; max: number } {
+  const min = parseConstant(minText, fallback.min);
+  const max = parseConstant(maxText, fallback.max);
   if (max === min) return { min, max: min + 1e-6 };
   return max > min ? { min, max } : { min: max, max: min };
 }

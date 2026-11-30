@@ -5,8 +5,8 @@ import {
   type MouseEvent as ReactMouseEvent,
   type WheelEvent as ReactWheelEvent
 } from 'react';
-import type { GraphSettings, PreparedExpression, Viewport } from '../types';
-import { parseDomainBounds, sampleExpression, sampleImplicitContours } from '../lib/mathParser';
+import type { GraphSettings, Point, PreparedExpression, Viewport } from '../types';
+import { parseDomainBounds, parsePolarRange, sampleExpression, sampleImplicitContours, samplePolar } from '../lib/mathParser';
 import { buildTicks, DEFAULT_VIEWPORT, panByPixels, screenToWorld, worldToScreen, zoomAt, zoomAtByAxis } from '../lib/viewport';
 
 interface GraphCanvasProps {
@@ -15,6 +15,20 @@ interface GraphCanvasProps {
   viewport: Viewport;
   settings: GraphSettings;
   onViewportChange: (next: Viewport) => void;
+}
+
+const contourCache = new Map<string, Point[][]>();
+
+/** Contours for one implicit row, reused when a redraw does not change the view or the equation. */
+function implicitContours(expr: PreparedExpression, bounds: Viewport, resolution: { width: number; height: number }): Point[][] {
+  const key = [expr.normalizedInput, expr.samples, bounds.xMin, bounds.xMax, bounds.yMin, bounds.yMax,
+    Math.round(resolution.width), Math.round(resolution.height)].join('|');
+  const cached = contourCache.get(key);
+  if (cached) return cached;
+  const contours = sampleImplicitContours(expr.implicitEvaluator!, bounds, expr.samples, undefined, resolution);
+  contourCache.set(key, contours);
+  if (contourCache.size > 24) contourCache.delete(contourCache.keys().next().value as string);
+  return contours;
 }
 
 function drawGraph(
@@ -135,11 +149,28 @@ function drawGraph(
     ctx.lineWidth = expr.lineWidth * window.devicePixelRatio;
     ctx.setLineDash(expr.dashed ? [10, 8] : []);
 
+    if (expr.mode === 'polar') {
+      if (!expr.polarEvaluator) return;
+      const range = parsePolarRange(expr.domainMin, expr.domainMax);
+      const paths = samplePolar(expr.polarEvaluator, range.min, range.max, expr.samples, viewport,
+        { width: width / dpr, height: height / dpr });
+      paths.forEach((path) => {
+        ctx.beginPath();
+        path.forEach((p, index) => {
+          const { px, py } = worldToScreen(p.x, p.y, width, height, viewport);
+          if (index === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      });
+      return;
+    }
+
     if (expr.mode === 'implicit' && expr.implicitEvaluator) {
       const domain = parseDomainBounds(expr.domainMin, expr.domainMax, viewport);
       const bounds = { ...viewport, xMin: Math.max(domain.xMin, viewport.xMin), xMax: Math.min(domain.xMax, viewport.xMax) };
       if (bounds.xMax <= bounds.xMin) return;
-      const segments = sampleImplicitContours(expr.implicitEvaluator, bounds, expr.samples);
+      const segments = implicitContours(expr, bounds, { width: width / dpr, height: height / dpr });
       segments.forEach((segment) => {
         if (segment.length < 2) {
           return;
@@ -263,9 +294,30 @@ export default function GraphCanvas({ theme, expressions, viewport, settings, on
     canvas.height = Math.round(size.height * dpr);
     canvas.style.width = `${size.width}px`;
     canvas.style.height = `${size.height}px`;
+  }, [size]);
 
-    drawGraph(canvas, expressions, viewport, settings);
+  // Coalesce redraws to at most one per animation frame, however fast the viewport changes.
+  const latestRef = useRef({ expressions, viewport, settings });
+  latestRef.current = { expressions, viewport, settings };
+  const frameRequestRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || frameRequestRef.current !== null) {
+      return;
+    }
+
+    frameRequestRef.current = requestAnimationFrame(() => {
+      frameRequestRef.current = null;
+      const latest = latestRef.current;
+      drawGraph(canvas, latest.expressions, latest.viewport, latest.settings);
+    });
   }, [expressions, settings, size, viewport, theme]);
+
+  useEffect(() => () => {
+    if (frameRequestRef.current !== null) cancelAnimationFrame(frameRequestRef.current);
+    frameRequestRef.current = null;
+  }, []);
 
   useEffect(() => {
     const onMouseMove = (event: MouseEvent) => {

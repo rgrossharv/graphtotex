@@ -114,3 +114,51 @@ test('TikZ export covers implicit, parametric surface and curve rows', () => {
   assert.match(code, /variable=\\t, domain=0:12\.56\d*, samples=\d+, samples y=0/);
   assert.match(code, /cos\(deg\(\\t\)\)/);
 });
+
+test('cylindrical, polar-height and spherical forms become parametric surfaces', () => {
+  const cylinder = row('r = 1 + cos(θ)');
+  assert.equal(cylinder.kind, 'parametric');
+  assert.deepEqual(cylinder.paramVars, ['theta', 'z']);
+  const cylinderMesh = geometryFor(cylinder, viewport);
+  assert.ok(cylinderMesh.quadCount > 100);
+  for (let o = 0; o < cylinderMesh.vertices.length; o += 3) {
+    const [x, y, z] = cylinderMesh.vertices.slice(o, o + 3);
+    if (Number.isNaN(z)) continue;
+    const theta = Math.atan2(y, x);
+    assert.ok(Math.abs(Math.hypot(x, y) - (1 + Math.cos(theta))) < 1e-9);
+  }
+  const zs = [...cylinderMesh.vertices].filter((_, i) => i % 3 === 2 && !Number.isNaN(cylinderMesh.vertices[i]));
+  assert.equal(Math.min(...zs), -10, 'z spans the view by default');
+  assert.equal(Math.max(...zs), 10);
+
+  const bowl = row('z = r^2/10 + sin(theta)');
+  assert.equal(bowl.kind, 'parametric');
+  assert.deepEqual(bowl.paramDefaults, ['radius', 'angle']);
+
+  const sphere = row('rho = 3');
+  assert.deepEqual(sphere.paramVars, ['theta', 'phi']);
+  const sphereMesh = geometryFor(sphere, viewport);
+  for (let o = 0; o < sphereMesh.vertices.length; o += 3) {
+    assert.ok(Math.abs(Math.hypot(...sphereMesh.vertices.slice(o, o + 3)) - 3) < 1e-9);
+  }
+  assert.match(prepareMath3D('1 + cos(theta)').error, /need an equation/);
+});
+
+test('implicit 3D equations can mix in r, theta, rho and phi', () => {
+  const cone = row('phi = pi/4');
+  assert.equal(cone.kind, 'implicit');
+  assert.ok(Math.abs(cone.implicitEvaluator(1, 0, 1)) < 1e-12);
+  const torus = row('(r - 6)^2 + z^2 = 4');
+  assert.equal(torus.kind, 'implicit');
+  assert.ok(geometryFor(torus, viewport).quadCount > 500);
+});
+
+test('TikZ export writes polar surfaces with their default ranges', () => {
+  const code = generateTikzExport3D({
+    expressions: [row('r = 1 + cos(theta)')],
+    viewport,
+    settings: { showGrid: false, showAxes: true, showBox: false }
+  });
+  assert.match(code, /domain=0:6\.28\d*, y domain=-10:10/);
+  assert.match(code, /cos\(deg\(x\)\)/);
+});

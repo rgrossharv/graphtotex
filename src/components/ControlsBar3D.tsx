@@ -102,6 +102,11 @@ export default function ControlsBar3D({
             <option value="helix">Helix (t)</option>
             <option value="trefoil">Trefoil knot (t)</option>
           </optgroup>
+          <optgroup label="Polar">
+            <option value="cardioid-cylinder">Cardioid cylinder r = f(θ)</option>
+            <option value="polar-ripple">z = f(r, θ)</option>
+            <option value="spherical-flower">Spherical ρ = f(θ, φ)</option>
+          </optgroup>
         </select>
       </label>
 

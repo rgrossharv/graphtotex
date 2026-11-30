@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { transformWithEsbuild } from 'vite';
+import { build } from 'esbuild';
 
-const { code } = await transformWithEsbuild(await readFile('src/lib/mathParser.ts', 'utf8'), 'mathParser.ts');
-const source = code.replace(/from "mathjs"/, `from ${JSON.stringify(import.meta.resolve('mathjs'))}`);
-const { prepareMath, sampleExpression } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const { outputFiles } = await build({
+  stdin: { contents: `export { prepareMath, sampleExpression, sampleImplicitContours, samplePolar, parsePolarRange } from './src/lib/mathParser';`, resolveDir: process.cwd() },
+  bundle: true,
+  write: false,
+  platform: 'node',
+  format: 'esm',
+  packages: 'external'
+});
+const source = outputFiles[0].text.replace(/from "mathjs"/g, `from ${JSON.stringify(import.meta.resolve('mathjs'))}`);
+const { prepareMath, sampleExpression, sampleImplicitContours, samplePolar, parsePolarRange } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 const sample = (input, viewport, samples = 50) => {
   const parsed = prepareMath(input);
   assert.equal(parsed.error, null);
@@ -70,4 +76,104 @@ test('adaptive sampling resolves curvature beyond a coarse uniform sample grid',
     const midpoint = Math.sin(20 * (a.x + b.x) / 2);
     assert.ok(Math.abs(midpoint - (a.y + b.y) / 2) <= 4 * 0.45 / 750 + 1e-8);
   }
+});
+
+const contours = (input, viewport = { xMin: -10, xMax: 10, yMin: -7.5, yMax: 7.5 }, samples = 500) => {
+  const parsed = prepareMath(input);
+  assert.equal(parsed.error, null);
+  assert.equal(parsed.mode, 'implicit');
+  return sampleImplicitContours(parsed.implicitEvaluator, viewport, samples);
+};
+
+test('implicit circles come back as one closed, accurate polyline', () => {
+  const paths = contours('x^2 + y^2 = 1');
+  assert.equal(paths.length, 1);
+  const [path] = paths;
+  assert.ok(path.length > 60, `only ${path.length} points`);
+  assert.deepEqual(path[0], path.at(-1));
+  for (const point of path) assert.ok(Math.abs(Math.hypot(point.x, point.y) - 1) < 1e-6);
+});
+
+test('implicit loops smaller than a coarse cell are still found', () => {
+  const paths = contours('(x - 0.13)^2 + (y + 0.21)^2 = 0.0025');
+  assert.equal(paths.length, 1);
+  for (const point of paths[0]) assert.ok(Math.abs(Math.hypot(point.x - 0.13, point.y + 0.21) - 0.05) < 1e-6);
+});
+
+test('implicit hyperbolas, lines in y and crossing curves', () => {
+  const hyperbola = contours('x*y = 1');
+  assert.equal(hyperbola.length, 2, 'two branches, never joined across the asymptotes');
+  for (const point of hyperbola.flat()) assert.ok(Math.abs(point.x * point.y - 1) < 1e-6);
+  const parabola = contours('x = y^2');
+  assert.equal(parabola.length, 1);
+  const cross = contours('x^2 = y^2');
+  assert.ok(cross.flat().every((point) => Math.abs(Math.abs(point.x) - Math.abs(point.y)) < 1e-6));
+});
+
+test('poles are not traced as implicit curves', () => {
+  for (const input of ['1/x = 0', 'tan(y) = x/1000']) {
+    const parsed = prepareMath(input);
+    const paths = sampleImplicitContours(parsed.implicitEvaluator, { xMin: -3, xMax: 3, yMin: -3, yMax: 3 }, 500);
+    for (const point of paths.flat()) assert.ok(Math.abs(parsed.implicitEvaluator(point.x, point.y)) < 1e-3, `${input} at ${point.x},${point.y}`);
+  }
+});
+
+test('dense implicit plots stay fast', () => {
+  const parsed = prepareMath('sin(x*y) = cos(x) + 0.2');
+  const start = performance.now();
+  const paths = sampleImplicitContours(parsed.implicitEvaluator, { xMin: -10, xMax: 10, yMin: -7.5, yMax: 7.5 }, 500);
+  const elapsed = performance.now() - start;
+  assert.ok(paths.length > 10);
+  assert.ok(elapsed < 250, `took ${elapsed.toFixed(1)}ms`);
+});
+
+const polar = (input, range = ['', ''], viewport = { xMin: -3, xMax: 3, yMin: -2.25, yMax: 2.25 }) => {
+  const parsed = prepareMath(input);
+  assert.equal(parsed.error, null, input);
+  assert.equal(parsed.mode, 'polar', input);
+  const { min, max } = parsePolarRange(...range);
+  return samplePolar(parsed.polarEvaluator, min, max, 500, viewport);
+};
+
+test('polar equations r = f(theta) are recognised, including Greek letters', () => {
+  for (const input of ['r = 1 + cos(theta)', '1 + cos(θ) = r', 'r=2', 'r = θ/π']) assert.equal(prepareMath(input).mode, 'polar', input);
+  assert.match(prepareMath('r = 1 + cos(theta)').latex, /\\theta/);
+  assert.match(prepareMath('1 + cos(theta)').error, /r = 1 \+ cos\(theta\)/);
+  assert.ok(prepareMath('r = x + theta').mode !== 'polar');
+});
+
+test('a cardioid is one smooth closed path on the curve', () => {
+  const paths = polar('r = 1 + cos(theta)');
+  assert.equal(paths.length, 1);
+  const [path] = paths;
+  assert.ok(path.length > 100);
+  for (const { x, y } of path) {
+    const r = Math.hypot(x, y);
+    const theta = Math.atan2(y, x);
+    assert.ok(Math.abs(r - (1 + Math.cos(theta))) < 1e-9);
+  }
+  assert.ok(Math.hypot(path[0].x - path.at(-1).x, path[0].y - path.at(-1).y) < 1e-9);
+});
+
+test('polar ranges accept pi expressions and spirals follow them', () => {
+  assert.deepEqual(parsePolarRange('', ''), { min: 0, max: 2 * Math.PI });
+  assert.deepEqual(parsePolarRange('-pi', '4π'), { min: -Math.PI, max: 4 * Math.PI });
+  const spiral = polar('r = theta/6', ['0', '6pi'], { xMin: -4, xMax: 4, yMin: -4, yMax: 4 });
+  const last = spiral.at(-1).at(-1);
+  assert.ok(Math.abs(Math.hypot(last.x, last.y) - Math.PI) < 1e-9);
+});
+
+test('polar poles break the path instead of drawing across', () => {
+  // r = 1/cos(theta) is the line x = 1, with poles at theta = pi/2 and 3pi/2.
+  const paths = polar('r = 1/cos(theta)');
+  assert.ok(paths.length >= 2);
+  for (const { x } of paths.flat()) assert.ok(Math.abs(x - 1) < 1e-9);
+});
+
+test('implicit equations can use r and theta', () => {
+  const parsed = prepareMath('r^2 = 4cos(2theta)');
+  assert.equal(parsed.mode, 'implicit');
+  const paths = sampleImplicitContours(parsed.implicitEvaluator, { xMin: -3, xMax: 3, yMin: -2.25, yMax: 2.25 }, 500);
+  assert.ok(paths.length >= 1);
+  for (const { x, y } of paths.flat()) assert.ok(Math.abs((x * x + y * y) ** 2 - 4 * (x * x - y * y)) < 1e-4);
 });

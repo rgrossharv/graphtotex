@@ -5,6 +5,8 @@ import GraphIcon from './GraphIcon';
 
 type ParamField = 'paramMin' | 'paramMax' | 'param2Min' | 'param2Max';
 
+const GREEK: Record<string, string> = { theta: 'θ', phi: 'φ', rho: 'ρ' };
+
 const KIND_NOUN: Record<PreparedExpression3D['kind'], string> = {
   surface: 'surface',
   implicit: 'implicit surface',
@@ -33,7 +35,15 @@ export default function ExpressionRow3D({
 }: ExpressionRow3DProps) {
   const [showSettings, setShowSettings] = useState(false);
   const isParametric = expression.kind === 'curve' || expression.kind === 'parametric';
-  const paramNames = expression.paramVars.length ? expression.paramVars : ['t'];
+  const paramNames = (expression.paramVars.length ? expression.paramVars : ['t']).map((name) => GREEK[name] ?? name);
+  const placeholders = (index: number): [string, string] => {
+    switch (expression.paramDefaults?.[index]) {
+      case 'halfAngle': return ['0', 'pi'];
+      case 'z': return ['z min', 'z max'];
+      case 'radius': return ['0', 'auto'];
+      default: return ['0', '2pi'];
+    }
+  };
   const noun = KIND_NOUN[expression.kind] ?? 'surface';
 
   const previewHtml = useMemo(
@@ -59,7 +69,7 @@ export default function ExpressionRow3D({
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
-          placeholder="z=f(x,y), x^2+y^2+z^2=1, or (cos(t), sin(t), t)"
+          placeholder="z=f(x,y), x^2+y^2+z^2=1, (cos(t), sin(t), t), r=1+cos(theta)"
           value={expression.rawInput}
           onChange={(event) => onChange(expression.id, { rawInput: event.target.value })}
         />
@@ -89,11 +99,11 @@ export default function ExpressionRow3D({
           {isParametric ? (
             <>
               {[
-                [`${paramNames[0]} min`, 'paramMin', '0'],
-                [`${paramNames[0]} max`, 'paramMax', '2pi'],
+                [`${paramNames[0]} min`, 'paramMin', placeholders(0)[0]],
+                [`${paramNames[0]} max`, 'paramMax', placeholders(0)[1]],
                 ...(paramNames.length > 1 ? [
-                  [`${paramNames[1]} min`, 'param2Min', '0'],
-                  [`${paramNames[1]} max`, 'param2Max', '2pi']
+                  [`${paramNames[1]} min`, 'param2Min', placeholders(1)[0]],
+                  [`${paramNames[1]} max`, 'param2Max', placeholders(1)[1]]
                 ] : [])
               ].map(([label, field, placeholder]) => (
                 <label key={field}>

@@ -46,7 +46,7 @@ function nextExpression3DId() {
   return `surface-${expression3DCounter}`;
 }
 
-function createExpression(input = ''): Expression {
+function createExpression(input = '', patch: Partial<Expression> = {}): Expression {
   return {
     id: nextExpressionId(),
     rawInput: input,
@@ -56,7 +56,8 @@ function createExpression(input = ''): Expression {
     dashed: false,
     samples: 500,
     domainMin: '',
-    domainMax: ''
+    domainMax: '',
+    ...patch
   };
 }
 
@@ -94,6 +95,24 @@ function exampleExpressions(key: string): Expression[] {
       return [createExpression('(x^(1-1/10.5))/(1-(1/10.5))')];
     case 'mixed':
       return [createExpression('1/(x-1)'), createExpression('exp(0.2*x)')];
+    case 'circle':
+      return [createExpression('x^2 + y^2 = 2'), createExpression('x*y = 0.5')];
+    case 'folium':
+      return [createExpression('x^3 + y^3 = 3*x*y')];
+    case 'heart':
+      return [createExpression('(x^2 + y^2 - 1)^3 = x^2*y^3')];
+    case 'lemniscate':
+      return [createExpression('(x^2 + y^2)^2 = 3*(x^2 - y^2)')];
+    case 'waves':
+      return [createExpression('sin(4x) = cos(4y)')];
+    case 'cardioid':
+      return [createExpression('r = 1 + cos(theta)')];
+    case 'rose':
+      return [createExpression('r = 1.8cos(4theta)')];
+    case 'spiral':
+      return [createExpression('r = theta/6', { domainMin: '0', domainMax: '6pi' })];
+    case 'polar-lemniscate':
+      return [createExpression('r^2 = 3cos(2theta)')];
     default:
       return INITIAL_EXPRESSIONS;
   }
@@ -123,6 +142,12 @@ function exampleExpressions3D(key: string): Expression3D[] {
       return [createExpression3D('((6 + 2cos(v))cos(u), (6 + 2cos(v))sin(u), 2sin(v))')];
     case 'helix':
       return [createExpression3D('(6cos(t), 6sin(t), t/2)', { paramMin: '-6pi', paramMax: '6pi', lineWidth: 2.5 })];
+    case 'cardioid-cylinder':
+      return [createExpression3D('r = 4 + 4cos(theta)', { param2Min: '-4', param2Max: '4' })];
+    case 'polar-ripple':
+      return [createExpression3D('z = 2cos(r) + sin(3theta)')];
+    case 'spherical-flower':
+      return [createExpression3D('rho = 5 + sin(4theta)sin(phi)^2 * 2')];
     case 'trefoil':
       return [createExpression3D('(2(sin(t) + 2sin(2t)), 2(cos(t) - 2cos(2t)), -2sin(3t))', { lineWidth: 2.5 })];
     default:
@@ -207,17 +232,7 @@ export default function App({ initialPage }: { initialPage?: Page }) {
   const preparedExpressions = useMemo<PreparedExpression[]>(
     () =>
       expressions.map((expr) => {
-        const parsed = prepareMath(expr.rawInput);
-        return {
-          ...expr,
-          mode: parsed.mode,
-          normalizedInput: parsed.normalizedInput,
-          latex: parsed.latex,
-          error: parsed.error,
-          evaluator: parsed.evaluator,
-          implicitEvaluator: parsed.implicitEvaluator,
-          node: parsed.node
-        };
+        return { ...expr, ...prepareMath(expr.rawInput) };
       }),
     [expressions]
   );

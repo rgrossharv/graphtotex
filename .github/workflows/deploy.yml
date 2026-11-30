@@ -31,20 +31,34 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # The CLI only depends on native/ and its build scripts. When none of them changed, reuse the
+      # zip built (and tested) by an earlier run instead of rebuilding Rust on four platforms.
+      - name: Reuse CLI build when native sources are unchanged
+        id: cli-cache
+        uses: actions/cache@v4
+        with:
+          path: public/downloads/graphtotex-pdf-${{ matrix.target }}.zip
+          key: cli-${{ matrix.target }}-${{ hashFiles('native/**', 'LICENSE', 'scripts/build-pdf-cli.mjs', 'scripts/pdf-toolchain.mjs') }}
+      - if: steps.cli-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - if: steps.cli-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - if: steps.cli-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
           key: ${{ matrix.target }}
-      - run: npm ci
-      - run: cargo test --manifest-path native/Cargo.toml --locked
-      - run: npm run build:cli
+      - if: steps.cli-cache.outputs.cache-hit != 'true'
+        run: npm ci
+      - if: steps.cli-cache.outputs.cache-hit != 'true'
+        run: cargo test --manifest-path native/Cargo.toml --locked
+      - if: steps.cli-cache.outputs.cache-hit != 'true'
+        run: npm run build:cli
         env:
           PDFTOTEX_TARGET: ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
@@ -68,18 +82,39 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The WebAssembly engine only depends on native/ and its build scripts.
+      - name: Reuse WebAssembly build when native sources are unchanged
+        id: wasm-cache
+        uses: actions/cache@v4
+        with:
+          path: public/vendor/pdf-to-tex
+          key: wasm-${{ hashFiles('native/**', 'scripts/build-pdf-wasm.mjs', 'scripts/pdf-toolchain.mjs') }}
+
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
 
+      # Compiling wasm-bindgen-cli from source takes minutes; keep the binary between runs.
+      - name: Restore WASM bindings tool
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        id: wasm-bindgen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-0.2.105-${{ runner.os }}
+
       - name: Install WASM bindings tool
+        if: steps.wasm-cache.outputs.cache-hit != 'true' && steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
         run: cargo install wasm-bindgen-cli --version 0.2.105 --locked
 
       - name: Build WebAssembly engine
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
         run: npm run build:wasm
 
       - uses: actions/download-artifact@v4
@@ -94,8 +129,20 @@ jobs:
       - name: Verify pages, calculations, and HTML exports
         run: npm test
 
+      - name: Restore Chromium for browser checks
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
       - name: Install Chromium for browser checks
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
+
+      - name: Install Chromium system libraries
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
 
       - name: Verify PDF conversion in production browser build
         run: npm run test:pdf:browser

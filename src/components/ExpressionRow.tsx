@@ -23,6 +23,7 @@ export default function ExpressionRow({
   onMoveDown
 }: ExpressionRowProps) {
   const [showSettings, setShowSettings] = useState(false);
+  const polar = expression.mode === 'polar';
 
   const previewHtml = useMemo(
     () => renderMathPreview(expression.latex, expression.normalizedInput || expression.rawInput),
@@ -47,7 +48,7 @@ export default function ExpressionRow({
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
-          placeholder="Type f(x) or equation, e.g. sin(x), x^2, y^2+x^2=1"
+          placeholder="f(x), x^2+y^2=1, or r = 1 + cos(theta)"
           value={expression.rawInput}
           onChange={(event) => onChange(expression.id, { rawInput: event.target.value })}
         />
@@ -75,21 +76,23 @@ export default function ExpressionRow({
             <button className="icon-btn" onClick={() => onMoveDown(expression.id)} disabled={index === total - 1} title="Move down" aria-label="Move expression down"><GraphIcon name="down" /></button>
           </div>
           <label>
-            Domain min
+            {polar ? 'θ min' : 'Domain min'}
             <input
-              type="number"
+              type={polar ? 'text' : 'number'}
+              spellCheck={false}
               value={expression.domainMin}
               onChange={(event) => onChange(expression.id, { domainMin: event.target.value })}
-              placeholder="auto"
+              placeholder={polar ? '0' : 'auto'}
             />
           </label>
           <label>
-            Domain max
+            {polar ? 'θ max' : 'Domain max'}
             <input
-              type="number"
+              type={polar ? 'text' : 'number'}
+              spellCheck={false}
               value={expression.domainMax}
               onChange={(event) => onChange(expression.id, { domainMax: event.target.value })}
-              placeholder="auto"
+              placeholder={polar ? '2pi' : 'auto'}
             />
           </label>
           <label>

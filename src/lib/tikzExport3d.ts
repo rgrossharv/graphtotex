@@ -5,6 +5,7 @@ import {
   implicitBounds,
   implicitResolution,
   meshImplicit,
+  paramRange,
   parametricSurfaceResolution
 } from './geometry3d';
 import { formatNumber } from './formatting';
@@ -83,8 +84,8 @@ function parametricSurfaceToTikz(expr: PreparedExpression3D, viewport: Viewport3
   const fns = expr.paramEvaluators;
   if (!fns || !expr.paramNodes) return [];
   const [uName, vName] = expr.paramVars;
-  const uRange = parseParamRange(expr.paramMin ?? '', expr.paramMax ?? '');
-  const vRange = parseParamRange(expr.param2Min ?? '', expr.param2Max ?? '');
+  const uRange = paramRange(expr, 0, viewport);
+  const vRange = paramRange(expr, 1, viewport);
   const n = Math.min(40, parametricSurfaceResolution(expr.samples));
   const style = `surf, ${colormapStyle(expr, index, expr.dashed ? '0.2' : '0.45')}`;
   const comment = `% Parametric surface ${index + 1}: ${label(expr)}, ${uName} in [${formatNumber(uRange.min)}, ${formatNumber(uRange.max)}], ${vName} in [${formatNumber(vRange.min)}, ${formatNumber(vRange.max)}]`;

@@ -1,6 +1,6 @@
 import type { ExportAxisScales, GraphSettings, PreparedExpression, Viewport } from '../types';
 import type { OperatorNode } from 'mathjs';
-import { parseDomainBounds, sampleExpression } from './mathParser';
+import { parseDomainBounds, parsePolarRange, sampleExpression, samplePolar } from './mathParser';
 import { convertAstToTikz } from './tikzExpr';
 import { buildTicks, getNiceTickStep } from './viewport';
 import { formatNumber } from './formatting';
@@ -143,6 +143,18 @@ function buildFrameAndWatermark(viewport: Viewport): string[] {
 function expressionToTikz(expr: PreparedExpression, viewport: Viewport): string[] {
   if (!expr.visible || expr.error) {
     return [];
+  }
+
+  if (expr.mode === 'polar') {
+    if (!expr.polarEvaluator) return [];
+    const range = parsePolarRange(expr.domainMin, expr.domainMax);
+    const paths = samplePolar(expr.polarEvaluator, range.min, range.max, expr.samples, viewport);
+    if (!paths.length) return [`% Skipped ${expr.rawInput}: no points inside the viewport.`];
+    return [
+      `% Polar curve ${expr.rawInput.replace(/[\r\n]/g, ' ')}, theta in [${formatNumber(range.min)}, ${formatNumber(range.max)}] (sampled).`,
+      ...paths.map((path) => `\\draw[${lineStyle(expr)}] plot coordinates {${downsample(path, 800)
+        .map((p) => `(${formatNumber(p.x)},${formatNumber(p.y)})`).join(' ')}};`)
+    ];
   }
 
   const domain = parseDomainBounds(expr.domainMin, expr.domainMax, viewport);

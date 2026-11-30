@@ -185,12 +185,28 @@ function gridGeometry(vertices: Float64Array, nu: number, nv: number, shaded: bo
   };
 }
 
+/** A parametric row's interval for parameter 0 or 1, honouring defaults of polar forms. */
+export function paramRange(expr: PreparedExpression3D, index: 0 | 1, b: Bounds3D): { min: number; max: number } {
+  const kind = expr.paramDefaults?.[index] ?? 'angle';
+  const fallback = kind === 'halfAngle' ? { min: 0, max: Math.PI }
+    : kind === 'z' ? { min: b.zMin, max: b.zMax }
+    : kind === 'radius' ? {
+      min: 0,
+      // The largest disk around the z axis that fits the x and y bounds, so the edge stays round.
+      max: Math.min(Math.max(Math.abs(b.xMin), Math.abs(b.xMax)), Math.max(Math.abs(b.yMin), Math.abs(b.yMax)))
+    }
+    : { min: 0, max: 2 * Math.PI };
+  return index === 0
+    ? parseParamRange(expr.paramMin ?? '', expr.paramMax ?? '', fallback)
+    : parseParamRange(expr.param2Min ?? '', expr.param2Max ?? '', fallback);
+}
+
 /** (x(u,v), y(u,v), z(u,v)) on a parameter grid. */
 function buildParametricSurface(expr: PreparedExpression3D, b: Bounds3D): ExpressionGeometry {
   const fns = expr.paramEvaluators;
   if (!fns) return EMPTY;
-  const uRange = parseParamRange(expr.paramMin ?? '', expr.paramMax ?? '');
-  const vRange = parseParamRange(expr.param2Min ?? '', expr.param2Max ?? '');
+  const uRange = paramRange(expr, 0, b);
+  const vRange = paramRange(expr, 1, b);
   const n = parametricSurfaceResolution(expr.samples);
   const stride = n + 1;
   const pts = new Float64Array(stride * stride * 3);

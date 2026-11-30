@@ -71,12 +71,14 @@ export interface Expression3D {
 }
 
 export interface PreparedExpression extends Expression {
-  mode: 'explicit' | 'implicit';
+  mode: 'explicit' | 'implicit' | 'polar';
   normalizedInput: string;
   latex: string | null;
   error: string | null;
   evaluator: ((x: number) => number | null) | null;
   implicitEvaluator: ((x: number, y: number) => number | null) | null;
+  /** r = f(θ) for polar rows. */
+  polarEvaluator?: ((theta: number) => number | null) | null;
   node: MathNode | null;
 }
 
@@ -91,6 +93,7 @@ export interface PreparedExpression3D extends Expression3D {
   paramVars: string[];
   node: MathNode | null;
   paramNodes: [MathNode, MathNode, MathNode] | null;
+  paramDefaults?: Array<'angle' | 'halfAngle' | 'z' | 'radius'>;
 }
 
 export interface Point {

@@ -79,6 +79,19 @@ export default function ControlsBar({
           <option value="sine">Sine + cosine</option>
           <option value="crra">CRRA style power</option>
           <option value="mixed">Rational + exponential</option>
+          <optgroup label="Implicit">
+            <option value="circle">Circle + hyperbola</option>
+            <option value="folium">Folium of Descartes</option>
+            <option value="heart">Heart</option>
+            <option value="lemniscate">Lemniscate</option>
+            <option value="waves">sin(4x) = cos(4y)</option>
+          </optgroup>
+          <optgroup label="Polar">
+            <option value="cardioid">Cardioid</option>
+            <option value="rose">Rose</option>
+            <option value="spiral">Spiral</option>
+            <option value="polar-lemniscate">r² = 3cos(2θ)</option>
+          </optgroup>
         </select>
       </label>
 

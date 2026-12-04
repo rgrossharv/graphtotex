@@ -26,6 +26,6 @@ Misc also compiles complete TeX documents to PDF using the bundled SwiftLaTeX pd
 
 After deployment, submit `https://graphtotex.com/sitemap.xml` in Google Search Console and inspect the four workspace URLs and the Desmos-to-TikZ guide to request indexing. Search engines control when pages are crawled and indexed.
 
-Built by Ryland Gross with Codex assistance; GPT 6.1 sol also worked on the project.
+Built by Ryland Gross with Codex and Claude assistance; GPT 6.1 Sol, 6.2 Sol, and Claude Opus 5.5 all worked on the project.
 
 GraphToTeX is public domain software under the [Unlicense](LICENSE). Bundled dependencies retain their own licenses. Citation metadata: [CITATION.cff](CITATION.cff) and [BibTeX](citation/graph-to-tex.bib).
